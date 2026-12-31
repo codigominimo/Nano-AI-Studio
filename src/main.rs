@@ -1,0 +1,50 @@
+// En release no se abre una consola junto a la ventana.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod engine;
+mod hub;
+mod store;
+mod ui;
+mod worker;
+
+use anyhow::{bail, Result};
+use std::{io::Write, path::Path, sync::atomic::AtomicBool};
+
+/// Modo consola: `run <modelo.gguf> <texto>` y `download <repo> <archivo>`.
+fn cli(args: &[String], store: &store::Store) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["run", model, prompt] => {
+            let mut session = engine::Session::new(engine::model::Model::load(
+                Path::new(model),
+                store.config().memory,
+            )?);
+            let settings = store.config().defaults;
+            let messages = [engine::Message { user: true, text: prompt.to_string() }];
+            rayon::ThreadPoolBuilder::new().num_threads(settings.threads.max(1)).build_global()?;
+            let stats = session.generate(&messages, &settings, &cancel, |text| {
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            })?;
+            println!("\n{stats:?}");
+            println!("CPU: {}", session.model.cpu_report());
+        }
+        ["download", repo, file] => {
+            let path = hub::download(repo, file, &store.models_dir(), &cancel, |_, _| {})?;
+            println!("{}", path.display());
+        }
+        _ => bail!("uso: nano-ai-studio [run <modelo> <texto> | download <repo> <archivo>]"),
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let store = store::Store::open()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        return cli(&args, &store);
+    }
+    let options = cpui::Options::new("Nano AI Studio").size(1100, 760).min_size(720, 480);
+    cpui::run(options, ui::Studio::new(store))?;
+    Ok(())
+}

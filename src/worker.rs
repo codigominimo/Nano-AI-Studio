@@ -1,0 +1,160 @@
+//! Hilo de inferencia y tareas de red. Todo llega a la interfaz como `Event`.
+
+use cpui::Waker;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, OnceLock,
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::{
+    engine::{
+        model::{Memory, Model},
+        Message, Session, Stats,
+    },
+    hub,
+    store::Settings,
+};
+
+pub enum Command {
+    Load(PathBuf, Memory),
+    Unload,
+    Generate { chat: u64, messages: Vec<Message>, settings: Settings },
+}
+
+pub enum Event {
+    Loaded { path: PathBuf, info: Vec<(&'static str, String)>, context_length: usize },
+    LoadFailed(String),
+    Unloaded,
+    Memory(String),
+    Text { chat: u64, text: String },
+    Done { chat: u64, result: Result<Stats, String> },
+    Repos(Result<Vec<hub::Repo>, String>),
+    Files(String, Result<Vec<hub::RepoFile>, String>),
+    Progress(u64, Option<u64>),
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// Envía eventos a la interfaz y la despierta para que se repinte.
+#[derive(Clone)]
+pub struct Notify {
+    tx: Sender<Event>,
+    pub waker: Arc<OnceLock<Waker>>,
+}
+
+impl Notify {
+    pub fn send(&self, event: Event) {
+        // Solo falla si la aplicación se está cerrando.
+        let _ = self.tx.send(event);
+        if let Some(waker) = self.waker.get() {
+            waker.wake();
+        }
+    }
+
+    /// Ejecuta una tarea bloqueante en otro hilo y notifica su resultado.
+    pub fn spawn(&self, task: impl FnOnce(&Notify) -> Event + Send + 'static) {
+        let notify = self.clone();
+        thread::spawn(move || {
+            let event = task(&notify);
+            notify.send(event);
+        });
+    }
+}
+
+pub struct Worker {
+    commands: Sender<Command>,
+    pub events: Receiver<Event>,
+    pub notify: Notify,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn start() -> Self {
+        let (commands, inbox) = channel();
+        let (tx, events) = channel();
+        let notify = Notify { tx, waker: Arc::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (out, stop) = (notify.clone(), cancel.clone());
+        thread::spawn(move || run(inbox, out, stop));
+        Self { commands, events, notify, cancel }
+    }
+
+    pub fn send(&self, command: Command) {
+        // Cargar o descargar no rearma la cancelación: detendría la parada pedida justo antes.
+        if matches!(command, Command::Generate { .. }) {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
+        let _ = self.commands.send(command);
+    }
+}
+
+fn run(inbox: Receiver<Command>, out: Notify, cancel: Arc<AtomicBool>) {
+    let mut session: Option<Session> = None;
+    let mut pool: Option<(usize, rayon::ThreadPool)> = None;
+    loop {
+        // Sin órdenes, cada segundo se revisa si hay que soltar o recuperar memoria.
+        let command = match inbox.recv_timeout(Duration::from_secs(1)) {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(session) = &mut session {
+                    session.balance();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        match command {
+            Command::Load(path, memory) => {
+                // Se libera el modelo anterior antes de cargar el nuevo para no sumar memoria.
+                session = None;
+                match Model::load(&path, memory) {
+                    Ok(model) => {
+                        let (info, context_length) = (model.info(), model.context_length);
+                        let mut new = Session::new(model);
+                        let status = out.clone();
+                        new.on_memory(move |text| status.send(Event::Memory(text)));
+                        out.send(Event::Loaded { path, info, context_length });
+                        new.balance();
+                        session = Some(new);
+                    }
+                    Err(e) => out.send(Event::LoadFailed(format!("{e:#}"))),
+                }
+            }
+            Command::Unload => {
+                session = None;
+                out.send(Event::Unloaded);
+            }
+            Command::Generate { chat, messages, settings } => {
+                let result = match &mut session {
+                    None => Err("no hay ningún modelo cargado".to_string()),
+                    Some(session) => {
+                        let threads = settings.threads.max(1);
+                        if pool.as_ref().is_none_or(|p| p.0 != threads) {
+                            pool = rayon::ThreadPoolBuilder::new()
+                                .num_threads(threads)
+                                .build()
+                                .ok()
+                                .map(|p| (threads, p));
+                        }
+                        let mut job = || {
+                            session.generate(&messages, &settings, &cancel, |text| {
+                                out.send(Event::Text { chat, text: text.to_string() })
+                            })
+                        };
+                        match &pool {
+                            Some((_, pool)) => pool.install(job),
+                            None => job(),
+                        }
+                        .map_err(|e| format!("{e:#}"))
+                    }
+                };
+                out.send(Event::Done { chat, result });
+            }
+        }
+    }
+}
