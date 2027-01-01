@@ -24,6 +24,8 @@ pub struct Settings {
     pub seed: i64,
     pub threads: usize,
     pub thinking: bool,
+    /// Ofrecer herramientas al modelo, si las admite.
+    pub tools: bool,
     pub system_prompt: String,
 }
 
@@ -41,6 +43,7 @@ impl Default for Settings {
             seed: -1,
             threads: cpus,
             thinking: false,
+            tools: false,
             system_prompt: "Eres un asistente útil. Responde en el idioma del usuario.".into(),
         }
     }

@@ -20,10 +20,13 @@ fn cli(args: &[String], store: &store::Store) -> Result<()> {
                 store.config().memory,
             )?);
             let settings = store.config().defaults;
-            let messages = [engine::Message { user: true, text: prompt.to_string() }];
+            let messages = [engine::Message::new(true, prompt)];
             rayon::ThreadPoolBuilder::new().num_threads(settings.threads.max(1)).build_global()?;
-            let stats = session.generate(&messages, &settings, &cancel, |text| {
-                print!("{text}");
+            let stats = session.reply(&messages, &settings, &cancel, |output| {
+                match output {
+                    engine::Output::Text(text) => print!("{text}"),
+                    engine::Output::Tool(step) => println!("\n[{} -> {}]", step.call, step.result),
+                }
                 let _ = std::io::stdout().flush();
             })?;
             println!("\n{stats:?}");

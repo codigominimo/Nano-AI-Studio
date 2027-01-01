@@ -37,6 +37,8 @@ answer better and need more memory.
   you no longer need them. Split GGUF files are handled together.
 - **Per-chat settings:** context size, response length, temperature, top-p, min-p, top-k, repetition
   penalty, seed, CPU threads, reasoning (Qwen3) and system prompt.
+- **Tools (experimental):** Qwen2 and Qwen3 models can use a calculator and know the current date
+  and time. Enable it per chat in the settings. Small models can still get answers wrong.
 - **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
   the app adjust it automatically according to free RAM and CPU load.
 - **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,

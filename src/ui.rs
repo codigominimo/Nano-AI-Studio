@@ -27,6 +27,7 @@ struct Loaded {
     path: PathBuf,
     info: Vec<(&'static str, String)>,
     context_length: usize,
+    tools: bool,
 }
 
 struct Download {
@@ -176,9 +177,9 @@ impl Studio {
         if chat.messages.is_empty() {
             chat.title = text.chars().take(22).collect::<String>().replace('\n', " ");
         }
-        chat.messages.push(Message { user: true, text });
+        chat.messages.push(Message::new(true, text));
         let messages = chat.messages.clone();
-        chat.messages.push(Message { user: false, text: String::new() });
+        chat.messages.push(Message::new(false, ""));
         let (id, settings) = (chat.id, chat.settings.clone());
         self.generating = Some(id);
         self.save_chat(self.current);
@@ -208,7 +209,8 @@ impl Studio {
         }
         if let Some(i) = self.chats.iter().position(|c| c.id == id) {
             // Una respuesta vacía no se conserva.
-            if self.chats[i].messages.last().is_some_and(|m| !m.user && m.text.is_empty()) {
+            let empty = |m: &Message| !m.user && m.text.is_empty() && m.steps.is_empty();
+            if self.chats[i].messages.last().is_some_and(empty) {
                 self.chats[i].messages.pop();
             }
             self.save_chat(i);
@@ -218,14 +220,14 @@ impl Studio {
     fn poll(&mut self) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
-                Event::Loaded { path, info, context_length } => {
+                Event::Loaded { path, info, context_length, tools } => {
                     self.loading = None;
                     if !path.starts_with(self.store.models_dir()) && !self.config.external.contains(&path) {
                         self.config.external.push(path.clone());
                     }
                     self.config.last_model = Some(path.clone());
                     self.save_config();
-                    self.model = Some(Loaded { path, info, context_length });
+                    self.model = Some(Loaded { path, info, context_length, tools });
                     self.view = View::Chat;
                 }
                 Event::LoadFailed(e) => {
@@ -244,6 +246,13 @@ impl Studio {
                     let chat = self.chats.iter_mut().find(|c| c.id == chat);
                     if let Some(m) = chat.and_then(|c| c.messages.last_mut()).filter(|m| !m.user) {
                         m.text.push_str(&text);
+                    }
+                }
+                Event::Tool { chat, step } => {
+                    let chat = self.chats.iter_mut().find(|c| c.id == chat);
+                    if let Some(m) = chat.and_then(|c| c.messages.last_mut()).filter(|m| !m.user) {
+                        m.text.clear();
+                        m.steps.push(step);
                     }
                 }
                 Event::Done { chat, result } => self.finish(chat, result),
@@ -373,8 +382,18 @@ impl Studio {
                         let bubble = if m.user { bubble.bg_muted() } else { bubble.bordered() };
                         bubble.children(|ui| {
                             ui.text(if m.user { "Tú" } else { "Asistente" }).muted();
+                            for step in &m.steps {
+                                if !step.before.is_empty() {
+                                    ui.text(&step.before).selectable();
+                                }
+                                ui.text(format_args!("Herramienta: {} → {}", step.call, step.result))
+                                    .muted()
+                                    .selectable();
+                            }
                             if m.text.is_empty() {
-                                ui.text("…");
+                                if m.steps.is_empty() {
+                                    ui.text("…");
+                                }
                             } else {
                                 ui.text(&m.text).selectable();
                             }
@@ -622,6 +641,11 @@ impl Studio {
 
     fn settings_view(&mut self, ui: &mut Ui<'_>) {
         let max_ctx = self.model.as_ref().map_or(131_072, |m| m.context_length).max(512);
+        let tools_label = if self.model.as_ref().is_some_and(|m| !m.tools) {
+            "Herramientas: calculadora y fecha actual (el modelo cargado no las admite)"
+        } else {
+            "Herramientas: calculadora y fecha actual (modelos Qwen)"
+        };
         let s = &mut self.chats[self.current].settings;
         let before = s.clone();
         let (mut as_default, mut reset) = (false, false);
@@ -656,6 +680,7 @@ impl Studio {
                 ui.number_input(&mut s.threads, 1..=256);
             });
             ui.switch(&mut s.thinking, "Razonamiento (modelos Qwen3)");
+            ui.switch(&mut s.tools, tools_label);
             ui.field("Prompt de sistema").children(|ui| {
                 ui.textarea(&mut s.system_prompt).multiline(3).max_rows(10);
             });

@@ -10,6 +10,7 @@ pub mod simd;
 mod system;
 pub mod tensor;
 pub mod tokenizer;
+pub mod tools;
 
 use anyhow::{bail, Result};
 use std::{
@@ -32,6 +33,16 @@ pub struct Stats {
     /// Mensajes antiguos descartados para que la conversación quepa en el contexto.
     pub dropped: usize,
 }
+
+/// Lo que va produciendo una respuesta.
+pub enum Output<'a> {
+    Text(&'a str),
+    /// Una herramienta usada; el texto emitido hasta ahora pasa a formar parte del paso.
+    Tool(tools::Step),
+}
+
+/// Máximo de rondas de herramientas en una respuesta.
+const MAX_TOOL_ROUNDS: usize = 5;
 
 /// Modelo cargado junto con la KV cache de la última conversación.
 pub struct Session {
@@ -78,13 +89,21 @@ impl Session {
 
     /// Construye el prompt descartando los turnos más antiguos hasta que quepa.
     fn prompt(&self, messages: &[Message], s: &Settings, limit: usize) -> Result<(Vec<u32>, usize)> {
+        let use_tools = s.tools && self.model.supports_tools();
+        // El último mensaje del usuario y lo que le sigue no se pueden descartar.
+        let last_user = messages.iter().rposition(|m| m.user).unwrap_or(0);
+        // La fecha va en el prompt: los modelos pequeños no la piden como herramienta.
+        let mut system = s.system_prompt.clone();
+        if let Some(now) = tools::now().filter(|_| use_tools) {
+            system = format!("{system}\n\nFecha y hora actuales: {now}.");
+        }
         let mut skip = 0;
         loop {
-            let tokens = chat::encode(&self.model, &s.system_prompt, &messages[skip..], s.thinking);
+            let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, use_tools);
             if tokens.len() <= limit {
                 return Ok((tokens, skip));
             }
-            if skip + 1 >= messages.len() {
+            if skip >= last_user {
                 bail!(
                     "el mensaje ocupa {} tokens y solo caben {limit}: sube el contexto",
                     tokens.len()
@@ -94,7 +113,64 @@ impl Session {
         }
     }
 
-    pub fn generate(
+    /// Responde a `messages`, ejecutando las herramientas que pida el modelo.
+    pub fn reply(
+        &mut self,
+        messages: &[Message],
+        s: &Settings,
+        cancel: &AtomicBool,
+        mut on_output: impl FnMut(Output),
+    ) -> Result<Stats> {
+        let use_tools = s.tools && self.model.supports_tools();
+        let mut messages = messages.to_vec();
+        messages.push(Message::new(false, ""));
+        let mut total = Stats::default();
+        for round in 0.. {
+            let pending = messages.last().is_some_and(|m| !m.steps.is_empty());
+            let sent_messages = &messages[..messages.len() - usize::from(!pending)];
+            let (mut text, mut sent) = (String::new(), 0);
+            let stats = self.generate(sent_messages, s, cancel, |chunk| {
+                text.push_str(chunk);
+                let end = if use_tools { tools::visible(&text) } else { text.len() };
+                if end > sent {
+                    on_output(Output::Text(&text[sent..end]));
+                    sent = end;
+                }
+            })?;
+            total.prompt_tokens += stats.prompt_tokens;
+            total.reused_tokens += stats.reused_tokens;
+            total.prompt_secs += stats.prompt_secs;
+            total.generated += stats.generated;
+            total.gen_secs += stats.gen_secs;
+            total.dropped = stats.dropped;
+
+            let calls = tools::parse(&text).filter(|_| use_tools && !cancel.load(Ordering::Relaxed));
+            let Some((before, calls)) = calls else {
+                if sent < text.len() {
+                    on_output(Output::Text(&text[sent..]));
+                }
+                break;
+            };
+            if round == MAX_TOOL_ROUNDS {
+                on_output(Output::Text("\n(Se alcanzó el límite de herramientas.)"));
+                break;
+            }
+            for (i, call) in calls.into_iter().enumerate() {
+                let step = tools::Step {
+                    before: if i == 0 { before.to_string() } else { String::new() },
+                    call: call.to_string(),
+                    result: tools::run(call),
+                };
+                if let Some(answer) = messages.last_mut() {
+                    answer.steps.push(step.clone());
+                }
+                on_output(Output::Tool(step));
+            }
+        }
+        Ok(total)
+    }
+
+    fn generate(
         &mut self,
         messages: &[Message],
         s: &Settings,

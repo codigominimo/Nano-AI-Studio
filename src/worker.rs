@@ -15,7 +15,8 @@ use std::{
 use crate::{
     engine::{
         model::{Memory, Model},
-        Message, Session, Stats,
+        tools::Step,
+        Message, Output, Session, Stats,
     },
     hub,
     store::Settings,
@@ -28,11 +29,12 @@ pub enum Command {
 }
 
 pub enum Event {
-    Loaded { path: PathBuf, info: Vec<(&'static str, String)>, context_length: usize },
+    Loaded { path: PathBuf, info: Vec<(&'static str, String)>, context_length: usize, tools: bool },
     LoadFailed(String),
     Unloaded,
     Memory(String),
     Text { chat: u64, text: String },
+    Tool { chat: u64, step: Step },
     Done { chat: u64, result: Result<Stats, String> },
     Repos(Result<Vec<hub::Repo>, String>),
     Files(String, Result<Vec<hub::RepoFile>, String>),
@@ -115,10 +117,11 @@ fn run(inbox: Receiver<Command>, out: Notify, cancel: Arc<AtomicBool>) {
                 match Model::load(&path, memory) {
                     Ok(model) => {
                         let (info, context_length) = (model.info(), model.context_length);
+                        let tools = model.supports_tools();
                         let mut new = Session::new(model);
                         let status = out.clone();
                         new.on_memory(move |text| status.send(Event::Memory(text)));
-                        out.send(Event::Loaded { path, info, context_length });
+                        out.send(Event::Loaded { path, info, context_length, tools });
                         new.balance();
                         session = Some(new);
                     }
@@ -142,8 +145,11 @@ fn run(inbox: Receiver<Command>, out: Notify, cancel: Arc<AtomicBool>) {
                                 .map(|p| (threads, p));
                         }
                         let mut job = || {
-                            session.generate(&messages, &settings, &cancel, |text| {
-                                out.send(Event::Text { chat, text: text.to_string() })
+                            session.reply(&messages, &settings, &cancel, |output| {
+                                out.send(match output {
+                                    Output::Text(text) => Event::Text { chat, text: text.to_string() },
+                                    Output::Tool(step) => Event::Tool { chat, step },
+                                })
                             })
                         };
                         match &pool {

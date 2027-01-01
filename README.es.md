@@ -37,6 +37,8 @@ grandes responden mejor y necesitan más memoria.
   los necesites. Los GGUF partidos se manejan juntos.
 - **Ajustes por chat:** contexto, longitud de respuesta, temperatura, top-p, min-p, top-k,
   penalización por repetición, semilla, hilos, razonamiento (Qwen3) y prompt de sistema.
+- **Herramientas (experimental):** los modelos Qwen2 y Qwen3 pueden usar una calculadora y conocen la
+  fecha y hora actuales. Se activan por chat en Ajustes. Los modelos pequeños aún pueden equivocarse.
 - **Memoria del modelo:** mantén en RAM del 100 % al 0 % de los pesos (el resto se lee del disco), o
   deja que la aplicación lo ajuste sola según la RAM libre y el uso de CPU.
 - **Detección de CPU:** elige las instrucciones más rápidas que admita tu procesador (genérico,

@@ -2,13 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::model::Model;
+use super::{model::Model, tools};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     /// `true` si lo escribió el usuario; `false` si es respuesta del modelo.
     pub user: bool,
     pub text: String,
+    /// Herramientas usadas antes de `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<tools::Step>,
+}
+
+impl Message {
+    pub fn new(user: bool, text: impl Into<String>) -> Self {
+        Self { user, text: text.into(), steps: Vec::new() }
+    }
 }
 
 /// Fragmentos del prompt: de plantilla (con tokens especiales) o texto del usuario.
@@ -17,19 +26,49 @@ enum Part<'a> {
     Text(&'a str),
 }
 
-pub fn encode(model: &Model, system: &str, messages: &[Message], thinking: bool) -> Vec<u32> {
+/// Con `use_tools` (solo en plantillas ChatML) se presentan las herramientas, y un último mensaje
+/// del asistente con pasos se continúa en lugar de cerrarse.
+pub fn encode(
+    model: &Model,
+    system: &str,
+    messages: &[Message],
+    thinking: bool,
+    use_tools: bool,
+) -> Vec<u32> {
     use Part::{Text, Tpl};
     let t = &model.chat_template;
     let system = system.trim();
     let mut parts = Vec::new();
 
     if t.contains("<|im_start|>") {
-        if !system.is_empty() {
-            parts.extend([Tpl("<|im_start|>system\n"), Text(system), Tpl("<|im_end|>\n")]);
+        if !system.is_empty() || use_tools {
+            parts.extend([Tpl("<|im_start|>system\n"), Text(system)]);
+            if use_tools {
+                parts.extend([Tpl("\n\n"), Tpl(tools::PROMPT)]);
+            }
+            parts.push(Tpl("<|im_end|>\n"));
         }
-        for m in messages {
-            let head = if m.user { "<|im_start|>user\n" } else { "<|im_start|>assistant\n" };
-            parts.extend([Tpl(head), Text(&m.text), Tpl("<|im_end|>\n")]);
+        for (i, m) in messages.iter().enumerate() {
+            if m.user {
+                parts.extend([Tpl("<|im_start|>user\n"), Text(&m.text), Tpl("<|im_end|>\n")]);
+                continue;
+            }
+            for step in &m.steps {
+                parts.extend([
+                    Tpl("<|im_start|>assistant\n"),
+                    Text(&step.before),
+                    Tpl("\n<tool_call>\n"),
+                    Text(&step.call),
+                    Tpl("\n</tool_call><|im_end|>\n"),
+                    Tpl("<|im_start|>user\n<tool_response>\n"),
+                    Text(&step.result),
+                    Tpl("\n</tool_response><|im_end|>\n"),
+                ]);
+            }
+            // El último mensaje con pasos es la respuesta que se está generando.
+            if i + 1 < messages.len() || m.steps.is_empty() {
+                parts.extend([Tpl("<|im_start|>assistant\n"), Text(&m.text), Tpl("<|im_end|>\n")]);
+            }
         }
         parts.push(Tpl("<|im_start|>assistant\n"));
         if !thinking && t.contains("enable_thinking") {

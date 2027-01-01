@@ -369,6 +369,13 @@ impl Model {
         Ok(model)
     }
 
+    /// Si el modelo usa el formato de herramientas de Qwen.
+    pub fn supports_tools(&self) -> bool {
+        matches!(self.arch.as_str(), "qwen2" | "qwen3")
+            && self.chat_template.contains("<|im_start|>")
+            && self.chat_template.contains("<tool_call>")
+    }
+
     pub fn new_cache(&self) -> Cache {
         let layers = (0..self.blocks.len())
             .map(|_| LayerCache {
