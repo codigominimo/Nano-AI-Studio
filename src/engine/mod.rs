@@ -1,5 +1,6 @@
 //! Motor de inferencia GGUF.
 
+mod agent;
 mod auto;
 pub mod chat;
 pub mod gguf;
@@ -43,6 +44,7 @@ pub enum Output<'a> {
 
 /// Máximo de rondas de herramientas en una respuesta.
 const MAX_TOOL_ROUNDS: usize = 5;
+const MAX_AGENT_ROUNDS: usize = 20;
 
 /// Modelo cargado junto con la KV cache de la última conversación.
 pub struct Session {
@@ -92,14 +94,26 @@ impl Session {
         let use_tools = s.tools && self.model.supports_tools();
         // El último mensaje del usuario y lo que le sigue no se pueden descartar.
         let last_user = messages.iter().rposition(|m| m.user).unwrap_or(0);
+        let folder = s.workspace.as_deref().filter(|_| use_tools);
         // La fecha va en el prompt: los modelos pequeños no la piden como herramienta.
         let mut system = s.system_prompt.clone();
         if let Some(now) = tools::now().filter(|_| use_tools) {
             system = format!("{system}\n\nFecha y hora actuales: {now}.");
         }
+        if let Some(folder) = folder {
+            // Con la lista delante, el modelo no tiene que inventarse qué hay.
+            let files = agent::overview(folder).unwrap_or_default();
+            system = format!(
+                "{system}\n\nEstás trabajando en la carpeta del proyecto del usuario. Contiene:\n{files}\n\n\
+                 Para leer o cambiar archivos llama a las herramientas con rutas relativas; no pidas \
+                 la ruta de la carpeta ni inventes contenidos."
+            );
+        }
+        let tool_prompt = use_tools
+            .then(|| if folder.is_some() { tools::AGENT_PROMPT } else { tools::PROMPT });
         let mut skip = 0;
         loop {
-            let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, use_tools);
+            let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, tool_prompt);
             if tokens.len() <= limit {
                 return Ok((tokens, skip));
             }
@@ -120,16 +134,28 @@ impl Session {
         s: &Settings,
         cancel: &AtomicBool,
         mut on_output: impl FnMut(Output),
+        mut approve: impl FnMut(&str) -> bool,
     ) -> Result<Stats> {
         let use_tools = s.tools && self.model.supports_tools();
+        let folder = s.workspace.as_deref().filter(|_| use_tools);
+        // Trabajar con archivos necesita más contexto y respuestas más largas.
+        let mut settings = s.clone();
+        if folder.is_some() {
+            settings.n_ctx = s.n_ctx.max(8192);
+            settings.max_tokens = s.max_tokens.max(2048);
+        }
+        let max_rounds = if folder.is_some() { MAX_AGENT_ROUNDS } else { MAX_TOOL_ROUNDS };
         let mut messages = messages.to_vec();
         messages.push(Message::new(false, ""));
         let mut total = Stats::default();
+        let mut force = false;
+        let mut forced = false;
         for round in 0.. {
             let pending = messages.last().is_some_and(|m| !m.steps.is_empty());
             let sent_messages = &messages[..messages.len() - usize::from(!pending)];
-            let (mut text, mut sent) = (String::new(), 0);
-            let stats = self.generate(sent_messages, s, cancel, |chunk| {
+            let prefill = if std::mem::take(&mut force) { tools::FORCE } else { "" };
+            let (mut text, mut sent) = (prefill.to_string(), 0);
+            let stats = self.generate(sent_messages, &settings, prefill, cancel, |chunk| {
                 text.push_str(chunk);
                 let end = if use_tools { tools::visible(&text) } else { text.len() };
                 if end > sent {
@@ -146,20 +172,34 @@ impl Session {
 
             let calls = tools::parse(&text).filter(|_| use_tools && !cancel.load(Ordering::Relaxed));
             let Some((before, calls)) = calls else {
+                // Un solo reintento: al ejecutarse la llamada, la explicación desaparece.
+                let cancelled = cancel.load(Ordering::Relaxed);
+                if folder.is_some() && !forced && !cancelled && tools::only_mentions(&text) {
+                    (force, forced) = (true, true);
+                    continue;
+                }
                 if sent < text.len() {
                     on_output(Output::Text(&text[sent..]));
                 }
                 break;
             };
-            if round == MAX_TOOL_ROUNDS {
+            if round == max_rounds {
                 on_output(Output::Text("\n(Se alcanzó el límite de herramientas.)"));
+                break;
+            }
+            // Los modelos pequeños pueden quedarse pidiendo lo mismo una y otra vez.
+            let repeated = messages
+                .last()
+                .is_some_and(|m| m.steps.iter().any(|step| calls.contains(&step.call.as_str())));
+            if repeated {
+                on_output(Output::Text("\n(El modelo repetía la misma acción y se ha detenido.)"));
                 break;
             }
             for (i, call) in calls.into_iter().enumerate() {
                 let step = tools::Step {
                     before: if i == 0 { before.to_string() } else { String::new() },
                     call: call.to_string(),
-                    result: tools::run(call),
+                    result: tools::run(call, folder, cancel, &mut approve),
                 };
                 if let Some(answer) = messages.last_mut() {
                     answer.steps.push(step.clone());
@@ -174,13 +214,17 @@ impl Session {
         &mut self,
         messages: &[Message],
         s: &Settings,
+        prefill: &str,
         cancel: &AtomicBool,
         mut on_text: impl FnMut(&str),
     ) -> Result<Stats> {
         let n_ctx = s.n_ctx.clamp(16, self.model.context_length);
         // Se reserva sitio para la respuesta, sin que ocupe más de la mitad del contexto.
         let limit = n_ctx - s.max_tokens.min(n_ctx / 2).max(1);
-        let (prompt, dropped) = self.prompt(messages, s, limit)?;
+        let (mut prompt, dropped) = self.prompt(messages, s, limit)?;
+        if !prefill.is_empty() {
+            self.model.tokenizer.encode_special(prefill, &mut prompt);
+        }
 
         let mut reuse = self.history.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
         // Hay que evaluar al menos un token para obtener logits.

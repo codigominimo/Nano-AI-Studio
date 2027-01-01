@@ -26,6 +26,8 @@ pub struct Settings {
     pub thinking: bool,
     /// Ofrecer herramientas al modelo, si las admite.
     pub tools: bool,
+    /// Carpeta sobre la que actúan las herramientas de archivos y comandos.
+    pub workspace: Option<PathBuf>,
     pub system_prompt: String,
 }
 
@@ -44,6 +46,7 @@ impl Default for Settings {
             threads: cpus,
             thinking: false,
             tools: false,
+            workspace: None,
             system_prompt: "Eres un asistente útil. Responde en el idioma del usuario.".into(),
         }
     }
@@ -56,6 +59,8 @@ pub struct Chat {
     pub title: String,
     pub messages: Vec<Message>,
     pub settings: Settings,
+    /// Si ya se eligió entre conversar y trabajar en un proyecto.
+    pub chosen: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

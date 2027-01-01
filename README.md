@@ -39,6 +39,10 @@ answer better and need more memory.
   penalty, seed, CPU threads, reasoning (Qwen3) and system prompt.
 - **Tools (experimental):** Qwen2 and Qwen3 models can use a calculator and know the current date
   and time. Enable it per chat in the settings. Small models can still get answers wrong.
+- **Agent mode (experimental):** choose a working folder and the assistant can list, read and search its
+  files, and write, edit or run PowerShell commands after you approve each action. File tools stay
+  inside the folder; **an approved command does not, and runs with your user permissions**. With small
+  models, requests in English work noticeably better than in Spanish.
 - **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
   the app adjust it automatically according to free RAM and CPU load.
 - **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,

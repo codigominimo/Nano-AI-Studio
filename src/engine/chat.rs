@@ -26,14 +26,14 @@ enum Part<'a> {
     Text(&'a str),
 }
 
-/// Con `use_tools` (solo en plantillas ChatML) se presentan las herramientas, y un último mensaje
-/// del asistente con pasos se continúa en lugar de cerrarse.
+/// `tools` presenta las herramientas (solo en plantillas ChatML). Un último mensaje del asistente
+/// con pasos se continúa en lugar de cerrarse.
 pub fn encode(
     model: &Model,
     system: &str,
     messages: &[Message],
     thinking: bool,
-    use_tools: bool,
+    tools: Option<&'static str>,
 ) -> Vec<u32> {
     use Part::{Text, Tpl};
     let t = &model.chat_template;
@@ -41,10 +41,10 @@ pub fn encode(
     let mut parts = Vec::new();
 
     if t.contains("<|im_start|>") {
-        if !system.is_empty() || use_tools {
+        if !system.is_empty() || tools.is_some() {
             parts.extend([Tpl("<|im_start|>system\n"), Text(system)]);
-            if use_tools {
-                parts.extend([Tpl("\n\n"), Tpl(tools::PROMPT)]);
+            if let Some(prompt) = tools {
+                parts.extend([Tpl("\n\n"), Tpl(prompt)]);
             }
             parts.push(Tpl("<|im_end|>\n"));
         }

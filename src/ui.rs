@@ -1,19 +1,20 @@
 //! Interfaz con CPUI: barra lateral de chats y vistas de chat, modelos y ajustes.
 
-use cpui::{App, FileDialog, Key, Ui};
+use cpui::{App, Key, Ui};
 use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
         Arc,
     },
 };
 
 use crate::{
-    engine::{model::Memory, simd::Isa, Message, Stats},
+    engine::{model::Memory, simd::Isa, tools, Message, Stats},
     hub,
     store::{Chat, Config, Settings, Store},
-    worker::{Command, Event, Worker},
+    worker::{Command, Event, Pick, Worker},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,7 +38,17 @@ struct Download {
     cancel: Arc<AtomicBool>,
 }
 
+/// Acción del modelo a la espera de que el usuario la permita o la rechace.
+struct Confirm {
+    chat: u64,
+    action: String,
+    reply: Sender<bool>,
+}
+
 pub struct Studio {
+    confirm: Option<Confirm>,
+    /// Hay un selector de Windows abierto.
+    picking: bool,
     store: Store,
     config: Config,
     worker: Worker,
@@ -78,7 +89,7 @@ fn file_name(path: &Path) -> String {
 
 fn new_chat(settings: &Settings) -> Chat {
     let id = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64);
-    Chat { id, title: "Chat nuevo".into(), messages: Vec::new(), settings: settings.clone() }
+    Chat { id, title: "Chat nuevo".into(), messages: Vec::new(), settings: settings.clone(), chosen: false }
 }
 
 impl Studio {
@@ -89,6 +100,8 @@ impl Studio {
             chats.push(new_chat(&config.defaults));
         }
         Self {
+            confirm: None,
+            picking: false,
             local: store.local_models(),
             view: if config.last_model.is_some() { View::Chat } else { View::Models },
             worker: Worker::start(),
@@ -163,11 +176,81 @@ impl Studio {
 
     fn stop(&mut self) {
         self.worker.cancel.store(true, Ordering::Relaxed);
+        // Al descartarla, la acción pendiente queda rechazada.
+        self.confirm = None;
+    }
+
+    /// Abre el selector de Windows en otro hilo para no bloquear la ventana.
+    fn pick(&mut self, pick: Pick) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        self.worker.notify.spawn(move |_| {
+            let dialog = rfd::FileDialog::new();
+            let path = match pick {
+                Pick::Model => dialog.add_filter("GGUF", &["gguf"]).pick_file(),
+                Pick::Project(_) | Pick::Workspace(_) => dialog.pick_folder(),
+            };
+            Event::Picked(pick, path)
+        });
+    }
+
+    fn picked(&mut self, pick: Pick, path: PathBuf) {
+        match pick {
+            Pick::Model => self.load(path),
+            Pick::Project(id) | Pick::Workspace(id) => {
+                let Some(i) = self.chats.iter().position(|c| c.id == id) else { return };
+                let chat = &mut self.chats[i];
+                chat.settings.workspace = Some(path);
+                if matches!(pick, Pick::Project(_)) {
+                    chat.settings.tools = true;
+                    // Con poca temperatura los modelos pequeños inventan menos.
+                    chat.settings.temperature = 0.2;
+                    chat.chosen = true;
+                }
+                if !self.chats[i].messages.is_empty() {
+                    self.save_chat(i);
+                }
+            }
+        }
+    }
+
+    /// Un chat nuevo pregunta primero si es para conversar o para un proyecto.
+    fn choosing(&self) -> bool {
+        let chat = &self.chats[self.current];
+        chat.messages.is_empty() && !chat.chosen
+    }
+
+    fn choice_view(&mut self, ui: &mut Ui<'_>) {
+        let supported = self.model.as_ref().is_none_or(|m| m.tools);
+        let chat = &mut self.chats[self.current];
+        let mut browse = None;
+        ui.column().fill().gap(12).children(|ui| {
+            ui.heading("¿Qué quieres hacer?");
+            if ui.button("Solo chatear").primary().clicked() {
+                chat.settings.workspace = None;
+                chat.chosen = true;
+            }
+            if ui.button("Trabajar en un proyecto…").disabled(!supported).clicked() {
+                browse = Some(Pick::Project(chat.id));
+            }
+            ui.text(if supported {
+                "En un proyecto, el asistente puede leer la carpeta que elijas. Antes de escribir \
+                 archivos o ejecutar comandos te pedirá permiso."
+            } else {
+                "El modelo cargado no permite trabajar en proyectos: usa un modelo Qwen2 o Qwen3."
+            })
+            .muted();
+        });
+        if let Some(pick) = browse {
+            self.pick(pick);
+        }
     }
 
     fn send_message(&mut self) {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.generating.is_some() || self.model.is_none() {
+        if text.is_empty() || self.generating.is_some() || self.model.is_none() || self.choosing() {
             return;
         }
         self.input.clear();
@@ -188,6 +271,7 @@ impl Studio {
 
     fn finish(&mut self, id: u64, result: Result<Stats, String>) {
         self.generating = None;
+        self.confirm = None;
         match result {
             Ok(s) => {
                 let speed = |n: usize, secs: f32| if secs > 0.0 { n as f32 / secs } else { 0.0 };
@@ -255,6 +339,19 @@ impl Studio {
                         m.steps.push(step);
                     }
                 }
+                Event::Confirm { chat, action, reply } => {
+                    // Si ya se pidió detener, se descarta (y así se rechaza).
+                    if !self.worker.cancel.load(Ordering::Relaxed) {
+                        self.confirm = Some(Confirm { chat, action, reply });
+                        self.view = View::Chat;
+                    }
+                }
+                Event::Picked(pick, path) => {
+                    self.picking = false;
+                    if let Some(path) = path {
+                        self.picked(pick, path);
+                    }
+                }
                 Event::Done { chat, result } => self.finish(chat, result),
                 Event::Repos(result) => {
                     self.searching = false;
@@ -303,6 +400,7 @@ impl Studio {
                     self.chats.insert(0, new_chat(&self.config.defaults));
                 } else {
                     self.chats[0].settings = self.config.defaults.clone();
+                    self.chats[0].chosen = false;
                 }
                 self.current = 0;
                 self.view = View::Chat;
@@ -372,8 +470,20 @@ impl Studio {
         if !self.memory_status.is_empty() {
             ui.text(&self.memory_status).muted();
         }
+        if self.choosing() {
+            self.choice_view(ui);
+            return;
+        }
 
         let chat = &self.chats[self.current];
+        if let Some(folder) = &chat.settings.workspace {
+            ui.text(format_args!("Proyecto: {}", folder.display())).muted();
+        }
+        let confirm = self.confirm.as_ref().map(|c| {
+            let title = self.chats.iter().find(|chat| chat.id == c.chat).map_or("", |c| c.title.as_str());
+            (format!("El asistente pide permiso en «{title}»"), c.action.as_str())
+        });
+        let mut answer = None;
         ui.key(("mensajes", chat.id), |ui| {
             ui.scroll().fill().gap(10).stick_to_end().children(|ui| {
                 for (i, m) in chat.messages.iter().enumerate() {
@@ -386,7 +496,7 @@ impl Studio {
                                 if !step.before.is_empty() {
                                     ui.text(&step.before).selectable();
                                 }
-                                ui.text(format_args!("Herramienta: {} → {}", step.call, step.result))
+                                ui.text(tools::summary(step))
                                     .muted()
                                     .selectable();
                             }
@@ -400,8 +510,27 @@ impl Studio {
                         });
                     });
                 }
+                if let Some((title, action)) = &confirm {
+                    ui.card().children(|ui| {
+                        ui.heading(title.as_str());
+                        ui.text(*action).selectable();
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("Permitir").primary().clicked() {
+                                answer = Some(true);
+                            }
+                            if ui.button("Rechazar").danger().clicked() {
+                                answer = Some(false);
+                            }
+                        });
+                    });
+                }
             });
         });
+        if let Some(allowed) = answer {
+            if let Some(confirm) = self.confirm.take() {
+                let _ = confirm.reply.send(allowed);
+            }
+        }
         if !self.stats.is_empty() {
             ui.text(&self.stats).muted();
         }
@@ -537,10 +666,7 @@ impl Studio {
                 }
             }
             if ui.button("Abrir archivo .gguf…").clicked() {
-                ui.show_file_dialog("abrir", FileDialog::open_file().filter("GGUF", &["gguf"]));
-            }
-            if let Some(path) = ui.file_dialog_result("abrir").and_then(|p| p.first()) {
-                load = Some(path.clone());
+                self.pick(Pick::Model);
             }
             if let Some(path) = load {
                 self.load(path);
@@ -642,10 +768,12 @@ impl Studio {
     fn settings_view(&mut self, ui: &mut Ui<'_>) {
         let max_ctx = self.model.as_ref().map_or(131_072, |m| m.context_length).max(512);
         let tools_label = if self.model.as_ref().is_some_and(|m| !m.tools) {
-            "Herramientas: calculadora y fecha actual (el modelo cargado no las admite)"
+            "Herramientas (el modelo cargado no las admite)"
         } else {
             "Herramientas: calculadora y fecha actual (modelos Qwen)"
         };
+        let id = self.chats[self.current].id;
+        let mut browse = false;
         let s = &mut self.chats[self.current].settings;
         let before = s.clone();
         let (mut as_default, mut reset) = (false, false);
@@ -681,6 +809,27 @@ impl Studio {
             });
             ui.switch(&mut s.thinking, "Razonamiento (modelos Qwen3)");
             ui.switch(&mut s.tools, tools_label);
+            if s.tools {
+                ui.field("Carpeta de trabajo (agente)")
+                    .description(
+                        "El asistente podrá leer y buscar en ella. Para escribir o ejecutar comandos \
+                         pedirá permiso; un comando permitido no está limitado a la carpeta. Usa al \
+                         menos 8192 de contexto y 2048 de respuesta.",
+                    )
+                    .children(|ui| {
+                        if let Some(folder) = &s.workspace {
+                            ui.text(folder.display().to_string()).selectable();
+                        }
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("Elegir carpeta…").clicked() {
+                                browse = true;
+                            }
+                            if s.workspace.is_some() && ui.button("Quitar").ghost().clicked() {
+                                s.workspace = None;
+                            }
+                        });
+                    });
+            }
             ui.field("Prompt de sistema").children(|ui| {
                 ui.textarea(&mut s.system_prompt).multiline(3).max_rows(10);
             });
@@ -699,6 +848,9 @@ impl Studio {
         }
         if changed && !self.chats[self.current].messages.is_empty() {
             self.save_chat(self.current);
+        }
+        if browse {
+            self.pick(Pick::Workspace(id));
         }
     }
 }

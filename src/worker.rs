@@ -35,11 +35,25 @@ pub enum Event {
     Memory(String),
     Text { chat: u64, text: String },
     Tool { chat: u64, step: Step },
+    /// El modelo quiere modificar algo: hay que responder por `reply` si se permite.
+    Confirm { chat: u64, action: String, reply: Sender<bool> },
     Done { chat: u64, result: Result<Stats, String> },
     Repos(Result<Vec<hub::Repo>, String>),
     Files(String, Result<Vec<hub::RepoFile>, String>),
     Progress(u64, Option<u64>),
     Downloaded(Result<PathBuf, String>),
+    /// Respuesta de un selector de Windows; `None` si se canceló.
+    Picked(Pick, Option<PathBuf>),
+}
+
+/// Para qué se abrió el selector.
+#[derive(Clone, Copy)]
+pub enum Pick {
+    /// Carpeta de un chat nuevo de proyecto.
+    Project(u64),
+    /// Carpeta de trabajo cambiada desde Ajustes.
+    Workspace(u64),
+    Model,
 }
 
 /// Envía eventos a la interfaz y la despierta para que se repinte.
@@ -145,12 +159,24 @@ fn run(inbox: Receiver<Command>, out: Notify, cancel: Arc<AtomicBool>) {
                                 .map(|p| (threads, p));
                         }
                         let mut job = || {
-                            session.reply(&messages, &settings, &cancel, |output| {
-                                out.send(match output {
-                                    Output::Text(text) => Event::Text { chat, text: text.to_string() },
-                                    Output::Tool(step) => Event::Tool { chat, step },
-                                })
-                            })
+                            session.reply(
+                                &messages,
+                                &settings,
+                                &cancel,
+                                |output| {
+                                    out.send(match output {
+                                        Output::Text(text) => Event::Text { chat, text: text.to_string() },
+                                        Output::Tool(step) => Event::Tool { chat, step },
+                                    })
+                                },
+                                |action| {
+                                    let (reply, answer) = channel();
+                                    out.send(Event::Confirm { chat, action: action.to_string(), reply });
+                                    // Si la interfaz descarta la petición, se rechaza.
+                                    let allowed = answer.recv().unwrap_or(false);
+                                    allowed && !cancel.load(Ordering::Relaxed)
+                                },
+                            )
                         };
                         match &pool {
                             Some((_, pool)) => pool.install(job),

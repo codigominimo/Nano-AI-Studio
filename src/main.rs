@@ -22,13 +22,19 @@ fn cli(args: &[String], store: &store::Store) -> Result<()> {
             let settings = store.config().defaults;
             let messages = [engine::Message::new(true, prompt)];
             rayon::ThreadPoolBuilder::new().num_threads(settings.threads.max(1)).build_global()?;
-            let stats = session.reply(&messages, &settings, &cancel, |output| {
+            let output = |output: engine::Output| {
                 match output {
                     engine::Output::Text(text) => print!("{text}"),
                     engine::Output::Tool(step) => println!("\n[{} -> {}]", step.call, step.result),
                 }
                 let _ = std::io::stdout().flush();
-            })?;
+            };
+            let approve = |action: &str| {
+                println!("\n{action}\n\n¿Permitir? [s/N]");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("s")
+            };
+            let stats = session.reply(&messages, &settings, &cancel, output, approve)?;
             println!("\n{stats:?}");
             println!("CPU: {}", session.model.cpu_report());
         }

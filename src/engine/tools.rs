@@ -1,26 +1,50 @@
-//! Herramientas que el modelo puede pedir (formato `<tool_call>` de Qwen). Todas son inofensivas:
-//! no leen ni escriben archivos, no usan la red y no ejecutan programas.
+//! Herramientas que el modelo puede pedir (formato `<tool_call>` de Qwen). Sin carpeta de trabajo
+//! solo hay calculadora; con ella se suman las de [`agent`](super::agent).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{path::Path, sync::atomic::AtomicBool};
+
+use super::agent;
 
 pub const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
 
-/// Texto que se añade al prompt de sistema para presentar las herramientas.
-pub const PROMPT: &str = r#"# Tools
+macro_rules! prompt {
+    ($($more:literal),*) => {
+        concat!(
+            r#"# Tools
 
 You may call one or more functions to assist with the user query.
 
 You are provided with function signatures within <tools></tools> XML tags:
 <tools>
-{"type": "function", "function": {"name": "calculadora", "description": "Evaluates an arithmetic expression. Supports + - * / % ^, parentheses and sqrt().", "parameters": {"type": "object", "properties": {"expresion": {"type": "string", "description": "For example: (12.5 + 3) * 4"}}, "required": ["expresion"]}}}
+{"type": "function", "function": {"name": "calculadora", "description": "Evaluates an arithmetic expression. Supports + - * / % ^, parentheses and sqrt().", "parameters": {"type": "object", "properties": {"expresion": {"type": "string", "description": "For example: (12.5 + 3) * 4"}}, "required": ["expresion"]}}}"#,
+            $($more,)*
+            r#"
 </tools>
 
 For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
 <tool_call>
 {"name": <function-name>, "arguments": <args-json-object>}
-</tool_call>"#;
+</tool_call>"#
+        )
+    };
+}
+
+/// Texto que se añade al prompt de sistema para presentar las herramientas.
+pub const PROMPT: &str = prompt!();
+
+/// Igual que [`PROMPT`], con las herramientas sobre la carpeta de trabajo.
+pub const AGENT_PROMPT: &str = prompt!(
+    r#"
+{"type": "function", "function": {"name": "list_files", "description": "Lists a folder of the project.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Relative path, . for the project root"}}}}}
+{"type": "function", "function": {"name": "read_file", "description": "Reads a text file of the project.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "line": {"type": "integer", "description": "First line to read"}}, "required": ["path"]}}}
+{"type": "function", "function": {"name": "search", "description": "Finds the lines that contain a text in the project files.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "path": {"type": "string"}}, "required": ["text"]}}}
+{"type": "function", "function": {"name": "write_file", "description": "Creates or overwrites a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
+{"type": "function", "function": {"name": "edit_file", "description": "Replaces old_text, which must appear exactly once, with new_text. Read the file first.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}}
+{"type": "function", "function": {"name": "run_command", "description": "Runs a Windows PowerShell command in the project folder and returns its output.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}"#
+);
 
 /// Una llamada ya ejecutada dentro de una respuesta del asistente.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,21 +86,81 @@ pub fn parse(text: &str) -> Option<(&str, Vec<&str>)> {
     (!calls.is_empty()).then(|| (before.trim(), calls))
 }
 
-/// Ejecuta una llamada. Los errores se devuelven como texto para que el modelo pueda corregirse.
-pub fn run(call: &str) -> String {
+/// Comienzo de respuesta que obliga al modelo a hacer una llamada.
+pub const FORCE: &str = "<tool_call>\n{\"name\": \"";
+
+/// Si el modelo, en vez de usar las herramientas, las nombra o pide la ruta que la aplicación ya
+/// conoce.
+pub fn only_mentions(text: &str) -> bool {
+    let asks_path = text.contains("ruta") && (text.contains("proporcion") || text.contains("indica"));
+    asks_path
+        || ["list_files", "read_file", "write_file", "edit_file", "run_command"]
+            .iter()
+            .any(|name| text.contains(name))
+}
+/// Descripción de un paso para el usuario, sin JSON ni salida interna.
+pub fn summary(step: &Step) -> String {
+    let value: Value = serde_json::from_str(&step.call).unwrap_or_default();
+    let arg = |key: &str| value["arguments"][key].as_str().unwrap_or_default();
+    let text = match value["name"].as_str().unwrap_or_default() {
+        "calculadora" => format!("Calculó {}", arg("expresion")),
+        "list_files" => "Miró los archivos de la carpeta".into(),
+        "read_file" => format!("Leyó {}", arg("path")),
+        "search" => format!("Buscó «{}»", arg("text")),
+        "write_file" => format!("Escribió {}", arg("path")),
+        "edit_file" => format!("Editó {}", arg("path")),
+        "run_command" => format!("Ejecutó: {}", arg("command")),
+        _ => "Intentó usar una herramienta que no existe".into(),
+    };
+    match step.result.strip_prefix("error: ") {
+        Some(error) => format!("No se completó «{text}»: {error}"),
+        None => text,
+    }
+}
+
+/// Ejecuta una llamada. Las que modifican algo solo se ejecutan si `approve` lo autoriza. Los
+/// errores se devuelven como texto para que el modelo pueda corregirse.
+pub fn run(
+    call: &str,
+    root: Option<&Path>,
+    cancel: &AtomicBool,
+    approve: &mut dyn FnMut(&str) -> bool,
+) -> String {
     let Ok(value) = serde_json::from_str::<Value>(call) else {
         return "error: la llamada no es un JSON válido".into();
     };
-    let result = match value["name"].as_str() {
-        Some("calculadora") => match value["arguments"]["expresion"].as_str() {
-            Some(expression) => calculate(expression).map(|n| n.to_string()),
-            None => Err("falta el argumento «expresion»"),
+    let args = &value["arguments"];
+    let result = match (value["name"].as_str(), root) {
+        (Some("calculadora"), _) => match args["expresion"].as_str() {
+            Some(expression) => calculate(expression).map(|n| n.to_string()).map_err(String::from),
+            None => Err("falta el argumento «expresion»".into()),
         },
-        _ => Err("herramienta desconocida"),
+        (Some(name), Some(root)) => {
+            if agent::needs_approval(name) && !approve(&describe(name, args)) {
+                Err("el usuario rechazó la acción; no la repitas".into())
+            } else {
+                agent::run(name, args, root, cancel)
+            }
+        }
+        _ => Err("herramienta desconocida".into()),
     };
     result.unwrap_or_else(|e| format!("error: {e}"))
 }
 
+/// Lo que se va a hacer, completo, para que el usuario decida.
+fn describe(name: &str, args: &Value) -> String {
+    let arg = |key: &str| args[key].as_str().unwrap_or_default();
+    match name {
+        "write_file" => format!("Escribir el archivo {} con este contenido:\n\n{}", arg("path"), arg("content")),
+        "edit_file" => format!(
+            "Editar el archivo {}.\n\nQuitar:\n{}\n\nPoner:\n{}",
+            arg("path"),
+            arg("old_text"),
+            arg("new_text")
+        ),
+        _ => format!("Ejecutar este comando de PowerShell:\n\n{}", arg("command")),
+    }
+}
 fn calculate(expression: &str) -> Result<f64, &'static str> {
     // El límite de longitud acota también la recursión.
     if expression.len() > 200 {
@@ -215,11 +299,15 @@ mod tests {
         let call = r#"{"name": "calculadora", "arguments": {"expresion": "6*7"}}"#;
         let text = format!("Un momento.\n<tool_call>\n{call}\n</tool_call>\n<tool_call>{call}</tool_call>");
         assert_eq!(parse(&text), Some(("Un momento.", vec![call, call])));
-        assert_eq!(run(call), "42");
+        let cancel = AtomicBool::new(false);
+        let mut deny = |_: &str| false;
+        assert_eq!(run(call, None, &cancel, &mut deny), "42");
+        let write = r#"{"name": "write_file", "arguments": {"path": "a", "content": "b"}}"#;
+        assert!(run(write, Some(Path::new(".")), &cancel, &mut deny).contains("rechazó"));
         assert_eq!(parse("sin llamadas"), None);
         assert_eq!(parse("<tool_call>\n{\"name\":"), None);
         assert_eq!(visible("Hola <tool_"), 5);
         assert_eq!(visible("a < b"), 5);
-        assert!(run("no es json").starts_with("error"));
+        assert!(run("no es json", None, &cancel, &mut deny).starts_with("error"));
     }
 }
