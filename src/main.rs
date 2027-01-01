@@ -54,7 +54,10 @@ fn main() -> Result<()> {
     if !args.is_empty() {
         return cli(&args, &store);
     }
-    let options = cpui::Options::new("Nano AI Studio").size(1100, 760).min_size(720, 480);
+    let mut options = cpui::Options::new("Nano AI Studio").size(1100, 760).min_size(720, 480);
+    if let Some(icon) = cpui::Bitmap::from_rgba(64, 64, include_bytes!("../assets/icon.rgba").as_slice()) {
+        options = options.icon(icon);
+    }
     cpui::run(options, ui::Studio::new(store))?;
     Ok(())
 }
