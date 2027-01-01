@@ -1,0 +1,7 @@
+name: Nano AI Studio
+description: >
+  Aplicación de escritorio para chatear en local con modelos de IA en formato GGUF, ejecutados en la
+  CPU con un motor propio escrito en Rust. Permite buscar y descargar modelos de Hugging Face.
+status: active
+phase: development
+category: artificial-intelligence
