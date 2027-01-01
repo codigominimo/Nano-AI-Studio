@@ -41,8 +41,8 @@ answer better and need more memory.
   and time. Enable it per chat in the settings. Small models can still get answers wrong.
 - **Agent mode (experimental):** choose a working folder and the assistant can list, read and search its
   files, and write, edit or run PowerShell commands after you approve each action. File tools stay
-  inside the folder; **an approved command does not, and runs with your user permissions**. With small
-  models, requests in English work noticeably better than in Spanish.
+  inside the folder; **an approved command does not, and runs with your user permissions**. Small models often
+  fail: they may refuse, or claim to have done something they did not. Check the steps shown in the chat.
 - **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
   the app adjust it automatically according to free RAM and CPU load.
 - **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,

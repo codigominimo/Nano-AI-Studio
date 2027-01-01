@@ -42,7 +42,7 @@ grandes responden mejor y necesitan más memoria.
 - **Modo agente (experimental):** elige una carpeta de trabajo y el asistente podrá listar, leer y
   buscar en sus archivos, y escribir, editar o ejecutar comandos de PowerShell si apruebas cada acción.
   Las herramientas de archivos no salen de la carpeta; **un comando aprobado sí puede, y se ejecuta con
-  tus permisos**. Con modelos pequeños, las peticiones en inglés funcionan bastante mejor que en español.
+  tus permisos**. Los modelos pequeños fallan a menudo: pueden negarse o afirmar que han hecho algo que no han hecho. Comprueba los pasos que aparecen en el chat.
 - **Memoria del modelo:** mantén en RAM del 100 % al 0 % de los pesos (el resto se lee del disco), o
   deja que la aplicación lo ajuste sola según la RAM libre y el uso de CPU.
 - **Detección de CPU:** elige las instrucciones más rápidas que admita tu procesador (genérico,
