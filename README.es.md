@@ -4,8 +4,8 @@
 
 Chatea con modelos de IA en tu propio ordenador. Nano AI Studio es una aplicación de escritorio
 pequeña que ejecuta modelos [GGUF](https://huggingface.co/models?library=gguf) en la CPU: sin tarjeta
-gráfica, sin cuenta y con tus conversaciones en tu equipo. Internet solo hace falta para buscar y
-descargar modelos.
+gráfica, sin cuenta y con tus conversaciones en tu equipo. Internet se usa para buscar y descargar
+modelos y, en modo agente, para las herramientas web y los conectores que apruebes.
 
 Está escrita en Rust, con motor de inferencia propio (sin `llama.cpp`) e interfaz hecha con
 [CPUI](https://cpui.io).
@@ -22,7 +22,8 @@ basta con ejecutarlo. No está firmado, así que Windows puede mostrar un aviso 
 
 ## Primeros pasos
 
-1. Abre la aplicación y entra en **Modelos**.
+1. Abre la aplicación y entra en **Modelos**. **Recomendados** valora tu equipo y sugiere qué
+   modelos le convienen.
 2. Busca en Hugging Face, por ejemplo `qwen2.5 instruct gguf`, o abre un `.gguf` que ya tengas.
 3. Pulsa **Descargar y cargar** y empieza a chatear.
 
