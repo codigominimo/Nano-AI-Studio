@@ -1,74 +1,98 @@
 # Nano AI Studio
 
-Motor de inferencia GGUF escrito en Rust, con interfaz de chat hecha con [CPUI](https://cpui.io).
-Se ejecuta en CPU, sin `llama.cpp` ni código C/C++ propio o compilado.
+**English** · [Español](README.es.md)
 
-## Compilar y ejecutar
+Chat with AI models on your own computer. Nano AI Studio is a small desktop app that runs
+[GGUF](https://huggingface.co/models?library=gguf) models on the CPU: no graphics card, no account,
+and your conversations stay on your machine. The internet is only needed to search for and download
+models.
 
-```sh
-cargo run --release
-```
+It is written in Rust, with its own inference engine (no `llama.cpp`) and a
+[CPUI](https://cpui.io) interface.
 
-El ejecutable queda en `target/release/nano-ai-studio.exe`.
-Arquitecturas: llama (incluye TinyLlama y SmolLM2), mistral, qwen2, qwen3, lfm2 (LFM2 y LFM2.5) y
-qwen4exp (Qwen4; sin decodificación especulativa MTP). Los GGUF partidos en varios archivos se
-descargan y abren juntos.
+![Nano AI Studio chatting with Qwen2.5 0.5B](docs/screenshot.png)
 
+*Qwen2.5 0.5B Instruct (Q4_K_M) running on CPU. The app's interface is currently in Spanish.*
 
-Al cargar un modelo detecta qué admite la CPU (genérico, SSSE3, AVX2, AVX-VNNI, AVX-512 VNNI), mide
-cada opción con los pesos del propio modelo y usa la más rápida; el mismo ejecutable sirve en
-cualquier x86-64. `NANO_AI_STUDIO_CPU=scalar|ssse3|avx2|avxvnni|avx512` fuerza una.
+## Download
 
-## Uso
+Get the Windows (64-bit) executable from the
+[latest release](https://github.com/codigominimo/Nano-AI-Studio/releases/latest). There is no
+installer: just run it. It is not code-signed, so Windows may show a SmartScreen warning.
 
-- **Modelos**: carga uno local, abre cualquier `.gguf` o busca y descarga de Hugging Face.
-  Las descargas cortadas se reanudan.
-  Desde ahí también se eliminan los modelos descargados (con confirmación) y las descargas a medias.
-  Los archivos abiertos desde otra carpeta solo se quitan de la lista.
-- **Chats**: la barra lateral permite crear, abrir y eliminar conversaciones.
-- **Ajustes** (por chat): contexto, longitud de respuesta, temperatura, top-p, min-p, top-k,
-  penalización por repetición, semilla, hilos, razonamiento (Qwen3) y prompt de sistema.
-- `Intro` envía el mensaje; `Mayús+Intro` salta de línea.
-- **Memoria del modelo** (en Modelos): del 100 % de los pesos en memoria al 0 % (todo desde disco),
-  de 10 en 10, o automática. Windows puede conservar el archivo en su caché mientras le sobre RAM.
-  La automática revisa cada segundo y sube o baja de 10 en 10. Hasta un 50 % de CPU usada por otros
-  programas no limita; por encima, quita un 10 % por cada 5 puntos (0 % a partir del 96 %). Si la
-  RAM libre baja del 10 % (mín. 1,5 GB), suelta además lo necesario para cubrir el déficit; y solo
-  ocupa memoria mientras quede libre más del 15 % (mín. 2 GB).
+## Getting started
 
-Modo consola:
+1. Open the app and go to **Modelos** (Models).
+2. Search Hugging Face, for example `qwen2.5 instruct gguf`, or open a `.gguf` file you already have.
+3. Press **Descargar y cargar** (Download and load) and start chatting.
 
-```sh
-nano-ai-studio download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q4_k_m.gguf
-nano-ai-studio run ruta/al/modelo.gguf "Hola"
-```
+A good first model is `qwen2.5-0.5b-instruct-q4_k_m.gguf` (about 490 MB) from
+`Qwen/Qwen2.5-0.5B-Instruct-GGUF`. Small models are fast but often make mistakes; larger ones
+answer better and need more memory.
 
-Los datos se guardan en `%LOCALAPPDATA%\nano-ai-studio` (cambiable con `NANO_AI_STUDIO_HOME`).
-Para repositorios restringidos de Hugging Face, define `HF_TOKEN`.
+## Features
 
-## Compatibilidad
+- **Chats:** create, open and delete conversations from the sidebar.
+- **Models:** search and download from Hugging Face, resume interrupted downloads, delete them when
+  you no longer need them. Split GGUF files are handled together.
+- **Per-chat settings:** context size, response length, temperature, top-p, min-p, top-k, repetition
+  penalty, seed, CPU threads, reasoning (Qwen3) and system prompt.
+- **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
+  the app adjust it automatically according to free RAM and CPU load.
+- **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,
+  AVX-VNNI, AVX-512 VNNI).
+- `Enter` sends the message; `Shift+Enter` adds a new line.
+
+## Compatibility
 
 | | |
 |---|---|
-| Arquitecturas | `llama` (LLaMA, Mistral, TinyLlama, SmolLM2), `qwen2`, `qwen3`, `lfm2`, `qwen4exp` |
-| Formatos | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K–Q6_K, IQ4_NL |
-| Tokenizadores | SentencePiece y BPE |
-| No soportado | GPU, Gemma, Phi, otros MoE (incluido `lfm2moe`), visión, audio, MTP |
+| Architectures | `llama` (LLaMA, Mistral, TinyLlama, SmolLM2), `qwen2`, `qwen3`, `lfm2` (LFM2, LFM2.5), `qwen4exp` |
+| Formats | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K–Q6_K, IQ4_NL |
+| Tokenizers | SentencePiece and BPE |
+| Not supported | GPU, Gemma, Phi, other MoE (including `lfm2moe`), vision, audio, MTP |
 
-Probado con modelos reales de Qwen2.5, Llama 3.2, TinyLlama, SmolLM2 y LFM2.5. `qwen4exp` se ha
-contrastado con llama.cpp en modelos diminutos, no con el de 35B. `qwen3`, Mistral,
-Q4_1, Q5_1 y BF16 están implementados pero no probados con un modelo real.
+Tested with real Qwen2.5, Llama 3.2, TinyLlama, SmolLM2 and LFM2.5 models. `qwen4exp` has been
+checked against llama.cpp on tiny models, not on the 35B one. `qwen3`, Mistral, Q4_1, Q5_1 and BF16
+are implemented but not tested with a real model.
 
-## Código
+## Console mode
 
-| Ruta | Contenido |
+```sh
+nano-ai-studio download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q4_k_m.gguf
+nano-ai-studio run path/to/model.gguf "Hello"
+```
+
+Release builds on Windows have no console window of their own, so redirect the output to see it
+(for example `... run model.gguf "Hello" > answer.txt`).
+
+## Configuration
+
+| Variable | Purpose |
 |---|---|
-| `src/engine/gguf.rs` | Lector GGUF (mmap) |
-| `src/engine/tensor.rs` | Cuantizaciones y producto de matrices |
-| `src/engine/model.rs` | Transformer, RoPE y KV cache |
-| `src/engine/tokenizer.rs`, `chat.rs`, `sampler.rs` | Tokens, plantillas y muestreo |
-| `src/hub.rs` | Hugging Face |
-| `src/store.rs` | Chats y ajustes |
-| `src/worker.rs`, `ui.rs` | Hilo de inferencia e interfaz |
+| `NANO_AI_STUDIO_HOME` | Data folder (default `%LOCALAPPDATA%\nano-ai-studio`) |
+| `NANO_AI_STUDIO_CPU` | Force `scalar`, `ssse3`, `avx2`, `avxvnni` or `avx512` |
+| `HF_TOKEN` | Access to gated Hugging Face repositories |
 
-Pruebas: `cargo test --release`.
+## Build from source
+
+```sh
+cargo run --release
+cargo test --release
+```
+
+The executable is written to `target/release/nano-ai-studio.exe`.
+
+| Path | Contents |
+|---|---|
+| `src/engine/gguf.rs` | GGUF reader (mmap) |
+| `src/engine/tensor.rs` | Quantizations and matrix product |
+| `src/engine/model.rs` | Transformer, RoPE and KV cache |
+| `src/engine/tokenizer.rs`, `chat.rs`, `sampler.rs` | Tokens, templates and sampling |
+| `src/hub.rs` | Hugging Face |
+| `src/store.rs` | Chats and settings |
+| `src/worker.rs`, `ui.rs` | Inference thread and interface |
+
+## License
+
+[MIT](LICENSE)
