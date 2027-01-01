@@ -111,6 +111,11 @@ impl Store {
         self.root.join("models")
     }
 
+    /// Conectores MCP declarados por el usuario.
+    pub fn mcp_config(&self) -> PathBuf {
+        self.root.join("mcp.json")
+    }
+
     pub fn config(&self) -> Config {
         read(&self.root.join("config.json")).unwrap_or_default()
     }

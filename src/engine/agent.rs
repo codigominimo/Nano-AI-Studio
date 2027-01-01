@@ -1,6 +1,7 @@
 //! Herramientas de agente sobre una carpeta de trabajo. Las de archivos no salen de ella; los
 //! comandos no están aislados, por eso escribir y ejecutar requieren la aprobación del usuario.
 
+use super::web;
 use serde_json::Value;
 use std::{
     fs,
@@ -18,7 +19,8 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Si la llamada modifica algo y debe aprobarla el usuario.
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_command")
+    matches!(name, "write_file" | "edit_file" | "run_command" | "move_file" | "delete_file" | "fetch_url" | "web_search")
+        || name.starts_with("mcp__")
 }
 
 pub fn run(name: &str, args: &Value, root: &Path, cancel: &AtomicBool) -> Result<String, String> {
@@ -72,6 +74,36 @@ pub fn run(name: &str, args: &Value, root: &Path, cancel: &AtomicBool) -> Result
             }
         }
         "run_command" => command(root, arg("command")?, cancel),
+        "find_files" => find(&resolve(root, ".")?, arg("name")?, cancel),
+        "move_file" => {
+            let (from, to) = (resolve(root, arg("path")?)?, resolve(root, arg("new_path")?)?);
+            if from == resolve(root, ".")? {
+                return Err("no se puede mover la carpeta del proyecto".into());
+            }
+            if to.symlink_metadata().is_ok() {
+                return Err("el destino ya existe".into());
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::rename(from, to).map_err(|e| e.to_string())?;
+            Ok("movido".into())
+        }
+        "delete_file" => {
+            let path = resolve(root, arg("path")?)?;
+            if path == resolve(root, ".")? {
+                return Err("no se puede borrar la carpeta del proyecto".into());
+            }
+            if path.symlink_metadata().is_err() {
+                return Err("no existe".into());
+            }
+            recycle(&path)?;
+            Ok("enviado a la papelera".into())
+        }
+        "fetch_url" => web::fetch(arg("url")?).map(truncate),
+        "web_search" => web::search(arg("query")?),
+        // La lista queda en el historial del chat: el modelo la vuelve a ver en cada ronda.
+        "update_plan" => Ok("lista anotada; sigue con la primera tarea pendiente".into()),
         _ => Err("herramienta desconocida".into()),
     }
 }
@@ -84,6 +116,26 @@ pub fn overview(root: &Path) -> Option<String> {
         text.push_str("\n…");
     }
     Some(text)
+}
+
+/// Habilidades del proyecto: archivos `.skills/*.md`, descritos por su primera línea.
+pub fn skills(root: &Path) -> String {
+    let Ok(dir) = resolve(root, ".skills") else { return String::new() };
+    let mut lines: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| {
+            let text = read(&e.path()).ok()?;
+            let about = text.lines().next().unwrap_or_default().trim_start_matches('#').trim();
+            let about: String = about.chars().take(120).collect();
+            Some(format!(".skills/{}: {about}", e.file_name().to_string_lossy()))
+        })
+        .collect();
+    lines.sort();
+    lines.truncate(10);
+    lines.join("\n")
 }
 
 /// Ruta dentro de `root`. Rechaza rutas absolutas, `..` y enlaces que lleven fuera.
@@ -122,7 +174,7 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-fn truncate(mut text: String) -> String {
+pub fn truncate(mut text: String) -> String {
     if text.len() > MAX_OUTPUT {
         let mut end = MAX_OUTPUT;
         while !text.is_char_boundary(end) {
@@ -145,6 +197,79 @@ fn list(dir: &Path) -> Result<String, String> {
         .collect();
     names.sort();
     Ok(if names.is_empty() { "(carpeta vacía)".into() } else { truncate(names.join("\n")) })
+}
+
+/// Archivos y carpetas cuyo nombre contiene `pattern`; admite `*`.
+fn find(root: &Path, pattern: &str, cancel: &AtomicBool) -> Result<String, String> {
+    let pattern = pattern.to_lowercase();
+    let pieces: Vec<&str> = pattern.split('*').filter(|p| !p.is_empty()).collect();
+    let (mut pending, mut found) = (vec![root.to_path_buf()], Vec::new());
+    while let Some(dir) = pending.pop() {
+        if cancel.load(Ordering::Relaxed) || found.len() >= 100 {
+            break;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let mut rest = name.as_str();
+            let matches = pieces.iter().all(|piece| {
+                rest.split_once(piece).map(|(_, after)| rest = after).is_some()
+            });
+            let path = entry.path();
+            if matches && found.len() < 100 {
+                found.push(path.strip_prefix(root).unwrap_or(&path).display().to_string());
+            }
+            // `file_type` no sigue enlaces.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && ![".git", "target", "node_modules"].contains(&name.as_str()) {
+                pending.push(path);
+            }
+        }
+    }
+    found.sort();
+    Ok(if found.is_empty() { "sin coincidencias".into() } else { truncate(found.join("\n")) })
+}
+
+/// Envía a la papelera de Windows.
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<(), String> {
+    #[repr(C)]
+    struct FileOp {
+        window: usize,
+        func: u32,
+        from: *const u16,
+        to: *const u16,
+        flags: u16,
+        aborted: i32,
+        mappings: usize,
+        title: *const u16,
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHFileOperationW(op: *mut FileOp) -> i32;
+    }
+    // La API no admite el prefijo `\\?\` y pide la lista terminada en dos ceros.
+    let text = path.display().to_string();
+    let from: Vec<u16> = text.strip_prefix(r"\\?\").unwrap_or(&text).encode_utf16().chain([0, 0]).collect();
+    const DELETE: u32 = 3;
+    // Deshacer, sin confirmación ni ventanas; si no cabe en la papelera, Windows pregunta.
+    const FLAGS: u16 = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000;
+    let mut op = FileOp {
+        window: 0,
+        func: DELETE,
+        from: from.as_ptr(),
+        to: std::ptr::null(),
+        flags: FLAGS,
+        aborted: 0,
+        mappings: 0,
+        title: std::ptr::null(),
+    };
+    // SAFETY: la estructura sigue el formato de Windows x64 y `from` vive durante la llamada.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && op.aborted == 0 { Ok(()) } else { Err(format!("no se pudo borrar (código {code})")) }
+}
+
+#[cfg(not(windows))]
+fn recycle(_: &Path) -> Result<(), String> {
+    Err("borrar solo está disponible en Windows".into())
 }
 
 /// Líneas que contienen `text`, sin distinguir mayúsculas. No sigue enlaces.
@@ -259,6 +384,14 @@ mod tests {
         if cfg!(windows) {
             let out = call("run_command", json!({"command": "Write-Output hola"})).unwrap();
             assert!(out.starts_with("hola") && out.ends_with("[código de salida 0]"), "{out}");
+        }
+        assert_eq!(call("find_files", json!({"name": "*.TXT"})).unwrap().replace('\\', "/"), "sub/a.txt");
+        call("move_file", json!({"path": "sub/a.txt", "new_path": "b.txt"})).unwrap();
+        assert!(call("delete_file", json!({"path": "."})).is_err());
+        assert!(call("delete_file", json!({"path": "../x"})).is_err());
+        if cfg!(windows) {
+            call("delete_file", json!({"path": "b.txt"})).unwrap();
+            assert!(!root.join("b.txt").exists());
         }
         fs::remove_dir_all(root).unwrap();
     }

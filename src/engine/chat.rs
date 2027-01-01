@@ -22,7 +22,7 @@ impl Message {
 
 /// Fragmentos del prompt: de plantilla (con tokens especiales) o texto del usuario.
 enum Part<'a> {
-    Tpl(&'static str),
+    Tpl(&'a str),
     Text(&'a str),
 }
 
@@ -33,7 +33,8 @@ pub fn encode(
     system: &str,
     messages: &[Message],
     thinking: bool,
-    tools: Option<&'static str>,
+    tools: Option<&str>,
+    context: &str,
 ) -> Vec<u32> {
     use Part::{Text, Tpl};
     let t = &model.chat_template;
@@ -45,6 +46,8 @@ pub fn encode(
             parts.extend([Tpl("<|im_start|>system\n"), Text(system)]);
             if let Some(prompt) = tools {
                 parts.extend([Tpl("\n\n"), Tpl(prompt)]);
+                // Lo que cambia (hora, archivos) va al final: lo anterior se queda en caché.
+                parts.push(Text(context));
             }
             parts.push(Tpl("<|im_end|>\n"));
         }

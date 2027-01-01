@@ -2,6 +2,8 @@
 
 mod agent;
 mod auto;
+mod mcp;
+mod web;
 pub mod chat;
 pub mod gguf;
 pub mod model;
@@ -15,6 +17,7 @@ pub mod tools;
 
 use anyhow::{bail, Result};
 use std::{
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -54,13 +57,16 @@ pub struct Session {
     balancer: auto::Balancer,
     /// Recibe la descripción del reparto de memoria cada vez que se mide.
     listener: Option<Box<dyn FnMut(String) + Send>>,
+    /// Archivo con los conectores MCP; arrancan al usar por primera vez un proyecto.
+    pub mcp_config: Option<PathBuf>,
+    mcp: Option<mcp::Hub>,
 }
 
 impl Session {
     pub fn new(model: Model) -> Self {
         let cache = model.new_cache();
         let balancer = auto::Balancer::default();
-        Self { model, cache, history: Vec::new(), balancer, listener: None }
+        Self { model, cache, history: Vec::new(), balancer, listener: None, mcp_config: None, mcp: None }
     }
 
     pub fn on_memory(&mut self, listener: impl FnMut(String) + Send + 'static) {
@@ -96,24 +102,39 @@ impl Session {
         let last_user = messages.iter().rposition(|m| m.user).unwrap_or(0);
         let folder = s.workspace.as_deref().filter(|_| use_tools);
         // La fecha va en el prompt: los modelos pequeños no la piden como herramienta.
-        let mut system = s.system_prompt.clone();
+        let system = s.system_prompt.clone();
+        let mut context = String::new();
         if let Some(now) = tools::now().filter(|_| use_tools) {
-            system = format!("{system}\n\nFecha y hora actuales: {now}.");
+            context = format!("\n\nFecha y hora actuales: {now}.");
         }
         if let Some(folder) = folder {
             // Con la lista delante, el modelo no tiene que inventarse qué hay.
             let files = agent::overview(folder).unwrap_or_default();
-            system = format!(
-                "{system}\n\nEstás trabajando en la carpeta del proyecto del usuario. Contiene:\n{files}\n\n\
+            context = format!(
+                "{context}\n\nEstás trabajando en la carpeta del proyecto del usuario. Contiene:\n{files}\n\n\
                  Para leer o cambiar archivos llama a las herramientas con rutas relativas; no pidas \
                  la ruta de la carpeta ni inventes contenidos."
             );
+            let skills = agent::skills(folder);
+            if !skills.is_empty() {
+                context = format!(
+                    "{context}\n\nHabilidades disponibles (si una encaja, léela con read_file y síguela):\n{skills}"
+                );
+            }
         }
-        let tool_prompt = use_tools
-            .then(|| if folder.is_some() { tools::AGENT_PROMPT } else { tools::PROMPT });
+        let mut tool_prompt = use_tools
+            .then(|| if folder.is_some() { tools::AGENT_PROMPT } else { tools::PROMPT }.to_string());
+        if let (Some(prompt), Some(mcp), Some(_)) = (&mut tool_prompt, &self.mcp, folder) {
+            if let Some(end) = prompt.find("\n</tools>") {
+                prompt.insert_str(end, &mcp.prompt);
+            }
+            if !mcp.errors.is_empty() {
+                context = format!("{context}\n\nConectores que no han arrancado: {}.", mcp.errors.join("; "));
+            }
+        }
         let mut skip = 0;
         loop {
-            let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, tool_prompt);
+            let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, tool_prompt.as_deref(), &context);
             if tokens.len() <= limit {
                 return Ok((tokens, skip));
             }
@@ -136,6 +157,19 @@ impl Session {
         mut on_output: impl FnMut(Output),
         mut approve: impl FnMut(&str) -> bool,
     ) -> Result<Stats> {
+        self.converse(messages, s, cancel, &mut on_output, &mut approve, false)
+    }
+
+    /// `helper` marca la respuesta de una subtarea, que no puede delegar ni preguntar.
+    fn converse(
+        &mut self,
+        messages: &[Message],
+        s: &Settings,
+        cancel: &AtomicBool,
+        on_output: &mut dyn FnMut(Output),
+        approve: &mut dyn FnMut(&str) -> bool,
+        helper: bool,
+    ) -> Result<Stats> {
         let use_tools = s.tools && self.model.supports_tools();
         let folder = s.workspace.as_deref().filter(|_| use_tools);
         // Trabajar con archivos necesita más contexto y respuestas más largas.
@@ -143,6 +177,9 @@ impl Session {
         if folder.is_some() {
             settings.n_ctx = s.n_ctx.max(8192);
             settings.max_tokens = s.max_tokens.max(2048);
+        }
+        if folder.is_some() && self.mcp.is_none() {
+            self.mcp = self.mcp_config.as_deref().map(mcp::Hub::load);
         }
         let max_rounds = if folder.is_some() { MAX_AGENT_ROUNDS } else { MAX_TOOL_ROUNDS };
         let mut messages = messages.to_vec();
@@ -196,10 +233,24 @@ impl Session {
                 break;
             }
             for (i, call) in calls.into_iter().enumerate() {
+                let (name, args) = tools::call_parts(call);
+                // Preguntar termina la respuesta: la contestación llega como otro mensaje.
+                if name == "ask_user" && folder.is_some() && !helper {
+                    let question = args["question"].as_str().unwrap_or_default();
+                    on_output(Output::Text(&format!("{before}\n{question}").trim().to_string()));
+                    return Ok(total);
+                }
+                let result = if name == "task" && folder.is_some() {
+                    self.delegate(&args, s, cancel, approve, helper)?
+                } else {
+                    let mut none = mcp::Hub::default();
+                    let mcp = self.mcp.as_mut().unwrap_or(&mut none);
+                    tools::run(call, mcp, folder, cancel, approve)
+                };
                 let step = tools::Step {
                     before: if i == 0 { before.to_string() } else { String::new() },
                     call: call.to_string(),
-                    result: tools::run(call, folder, cancel, &mut approve),
+                    result,
                 };
                 if let Some(answer) = messages.last_mut() {
                     answer.steps.push(step.clone());
@@ -208,6 +259,30 @@ impl Session {
             }
         }
         Ok(total)
+    }
+
+    /// Resuelve una subtarea en una conversación aparte y devuelve lo que hizo y contestó.
+    fn delegate(
+        &mut self,
+        args: &serde_json::Value,
+        s: &Settings,
+        cancel: &AtomicBool,
+        approve: &mut dyn FnMut(&str) -> bool,
+        helper: bool,
+    ) -> Result<String> {
+        let Some(prompt) = args["prompt"].as_str().filter(|_| !helper) else {
+            return Ok("error: no se puede delegar esta subtarea".into());
+        };
+        let (mut actions, mut answer) = (String::new(), String::new());
+        let mut collect = |output: Output| match output {
+            Output::Text(text) => answer.push_str(text),
+            Output::Tool(step) => {
+                actions.push_str(&format!("• {}\n", tools::summary(&step)));
+                answer.clear();
+            }
+        };
+        self.converse(&[Message::new(true, prompt)], s, cancel, &mut collect, approve, true)?;
+        Ok(agent::truncate(format!("{actions}{answer}")))
     }
 
     fn generate(

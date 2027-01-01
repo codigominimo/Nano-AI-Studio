@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::Path, sync::atomic::AtomicBool};
 
-use super::agent;
+use super::{agent, mcp};
 
 pub const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
@@ -43,7 +43,15 @@ pub const AGENT_PROMPT: &str = prompt!(
 {"type": "function", "function": {"name": "search", "description": "Finds the lines that contain a text in the project files.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "path": {"type": "string"}}, "required": ["text"]}}}
 {"type": "function", "function": {"name": "write_file", "description": "Creates or overwrites a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
 {"type": "function", "function": {"name": "edit_file", "description": "Replaces old_text, which must appear exactly once, with new_text. Read the file first.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}}
-{"type": "function", "function": {"name": "run_command", "description": "Runs a Windows PowerShell command in the project folder and returns its output.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}"#
+{"type": "function", "function": {"name": "run_command", "description": "Runs a Windows PowerShell command in the project folder and returns its output.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}
+{"type": "function", "function": {"name": "find_files", "description": "Finds files and folders by name in the project. Accepts *.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}}
+{"type": "function", "function": {"name": "move_file", "description": "Moves or renames a file or folder.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "new_path": {"type": "string"}}, "required": ["path", "new_path"]}}}
+{"type": "function", "function": {"name": "delete_file", "description": "Sends a file or folder to the recycle bin.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
+{"type": "function", "function": {"name": "web_search", "description": "Searches the web.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}
+{"type": "function", "function": {"name": "fetch_url", "description": "Reads the text of a web page.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}
+{"type": "function", "function": {"name": "update_plan", "description": "Writes down the task list for work with several steps.", "parameters": {"type": "object", "properties": {"tasks": {"type": "array", "items": {"type": "string"}}}, "required": ["tasks"]}}}
+{"type": "function", "function": {"name": "ask_user", "description": "Asks the user a question and waits for the answer.", "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}}
+{"type": "function", "function": {"name": "task", "description": "Hands a self-contained subtask to a helper that starts with an empty conversation and returns its answer.", "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}}}"#
 );
 
 /// Una llamada ya ejecutada dentro de una respuesta del asistente.
@@ -94,7 +102,7 @@ pub const FORCE: &str = "<tool_call>\n{\"name\": \"";
 pub fn only_mentions(text: &str) -> bool {
     let asks_path = text.contains("ruta") && (text.contains("proporcion") || text.contains("indica"));
     asks_path
-        || ["list_files", "read_file", "write_file", "edit_file", "run_command"]
+        || ["list_files", "read_file", "write_file", "edit_file", "run_command", "find_files", "move_file", "delete_file", "web_search", "fetch_url"]
             .iter()
             .any(|name| text.contains(name))
 }
@@ -110,6 +118,17 @@ pub fn summary(step: &Step) -> String {
         "write_file" => format!("Escribió {}", arg("path")),
         "edit_file" => format!("Editó {}", arg("path")),
         "run_command" => format!("Ejecutó: {}", arg("command")),
+        "find_files" => format!("Buscó archivos llamados «{}»", arg("name")),
+        "move_file" => format!("Movió {} a {}", arg("path"), arg("new_path")),
+        "delete_file" => format!("Envió {} a la papelera", arg("path")),
+        "web_search" => format!("Buscó en internet «{}»", arg("query")),
+        "fetch_url" => format!("Leyó la página {}", arg("url")),
+        "update_plan" => {
+            let tasks = value["arguments"]["tasks"].as_array().into_iter().flatten();
+            tasks.filter_map(Value::as_str).fold("Lista de tareas:".into(), |list, t| format!("{list}\n• {t}"))
+        }
+        "task" => format!("Delegó una subtarea: {}\n{}", arg("prompt"), step.result),
+        name if name.starts_with("mcp__") => format!("Usó el conector {}", name[5..].replacen("__", " › ", 1)),
         _ => "Intentó usar una herramienta que no existe".into(),
     };
     match step.result.strip_prefix("error: ") {
@@ -122,6 +141,7 @@ pub fn summary(step: &Step) -> String {
 /// errores se devuelven como texto para que el modelo pueda corregirse.
 pub fn run(
     call: &str,
+    mcp: &mut mcp::Hub,
     root: Option<&Path>,
     cancel: &AtomicBool,
     approve: &mut dyn FnMut(&str) -> bool,
@@ -138,6 +158,8 @@ pub fn run(
         (Some(name), Some(root)) => {
             if agent::needs_approval(name) && !approve(&describe(name, args)) {
                 Err("el usuario rechazó la acción; no la repitas".into())
+            } else if name.starts_with("mcp__") {
+                mcp.call(name, args)
             } else {
                 agent::run(name, args, root, cancel)
             }
@@ -145,6 +167,12 @@ pub fn run(
         _ => Err("herramienta desconocida".into()),
     };
     result.unwrap_or_else(|e| format!("error: {e}"))
+}
+
+/// Nombre y argumentos de una llamada.
+pub fn call_parts(call: &str) -> (String, Value) {
+    let mut value: Value = serde_json::from_str(call).unwrap_or_default();
+    (value["name"].as_str().unwrap_or_default().to_string(), value["arguments"].take())
 }
 
 /// Lo que se va a hacer, completo, para que el usuario decida.
@@ -158,7 +186,12 @@ fn describe(name: &str, args: &Value) -> String {
             arg("old_text"),
             arg("new_text")
         ),
-        _ => format!("Ejecutar este comando de PowerShell:\n\n{}", arg("command")),
+        "run_command" => format!("Ejecutar este comando de PowerShell:\n\n{}", arg("command")),
+        "move_file" => format!("Mover {} a {}", arg("path"), arg("new_path")),
+        "delete_file" => format!("Enviar a la papelera: {}", arg("path")),
+        "web_search" => format!("Buscar en internet (DuckDuckGo):\n\n{}", arg("query")),
+        "fetch_url" => format!("Leer esta página de internet:\n\n{}", arg("url")),
+        _ => format!("Usar el conector {name} con estos datos:\n\n{args}"),
     }
 }
 fn calculate(expression: &str) -> Result<f64, &'static str> {
@@ -301,13 +334,14 @@ mod tests {
         assert_eq!(parse(&text), Some(("Un momento.", vec![call, call])));
         let cancel = AtomicBool::new(false);
         let mut deny = |_: &str| false;
-        assert_eq!(run(call, None, &cancel, &mut deny), "42");
+        let mut mcp = mcp::Hub::default();
+        assert_eq!(run(call, &mut mcp, None, &cancel, &mut deny), "42");
         let write = r#"{"name": "write_file", "arguments": {"path": "a", "content": "b"}}"#;
-        assert!(run(write, Some(Path::new(".")), &cancel, &mut deny).contains("rechazó"));
+        assert!(run(write, &mut mcp, Some(Path::new(".")), &cancel, &mut deny).contains("rechazó"));
         assert_eq!(parse("sin llamadas"), None);
         assert_eq!(parse("<tool_call>\n{\"name\":"), None);
         assert_eq!(visible("Hola <tool_"), 5);
         assert_eq!(visible("a < b"), 5);
-        assert!(run("no es json", None, &cancel, &mut deny).starts_with("error"));
+        assert!(run("no es json", &mut mcp, None, &cancel, &mut deny).starts_with("error"));
     }
 }

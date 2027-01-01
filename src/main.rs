@@ -19,6 +19,7 @@ fn cli(args: &[String], store: &store::Store) -> Result<()> {
                 Path::new(model),
                 store.config().memory,
             )?);
+            session.mcp_config = Some(store.mcp_config());
             let settings = store.config().defaults;
             let messages = [engine::Message::new(true, prompt)];
             rayon::ThreadPoolBuilder::new().num_threads(settings.threads.max(1)).build_global()?;

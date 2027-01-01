@@ -43,6 +43,14 @@ grandes responden mejor y necesitan más memoria.
   buscar en sus archivos, y escribir, editar o ejecutar comandos de PowerShell si apruebas cada acción.
   Las herramientas de archivos no salen de la carpeta; **un comando aprobado sí puede, y se ejecuta con
   tus permisos**. Los modelos pequeños fallan a menudo: pueden negarse o afirmar que han hecho algo que no han hecho. Comprueba los pasos que aparecen en el chat.
+- **Más herramientas en modo agente:** buscar archivos por nombre; mover, renombrar y enviar a la
+  papelera; buscar en internet (DuckDuckGo) y leer páginas; lista de tareas, preguntas al usuario y
+  subtareas. Todo lo que cambie algo o salga de tu equipo pide permiso.
+- **Habilidades:** los archivos `.skills/*.md` del proyecto se ofrecen al modelo, descritos por su
+  primera línea.
+- **Conectores MCP (stdio):** decláralos en `%LOCALAPPDATA%\nano-ai-studio\mcp.json` con el formato
+  `{"mcpServers": {"nombre": {"command": "...", "args": []}}}`. Son programas que se ejecutan con tus
+  permisos; cada llamada pide permiso. Vuelve a cargar el modelo tras cambiar el archivo.
 - **Memoria del modelo:** mantén en RAM del 100 % al 0 % de los pesos (el resto se lee del disco), o
   deja que la aplicación lo ajuste sola según la RAM libre y el uso de CPU.
 - **Detección de CPU:** elige las instrucciones más rápidas que admita tu procesador (genérico,

@@ -43,6 +43,13 @@ answer better and need more memory.
   files, and write, edit or run PowerShell commands after you approve each action. File tools stay
   inside the folder; **an approved command does not, and runs with your user permissions**. Small models often
   fail: they may refuse, or claim to have done something they did not. Check the steps shown in the chat.
+- **More agent tools:** find files by name; move, rename and send to the recycle bin; search the web
+  (DuckDuckGo) and read pages; task list, questions to the user and subtasks. Anything that changes
+  something or leaves your computer asks for permission.
+- **Skills:** the project's `.skills/*.md` files are offered to the model, described by their first line.
+- **MCP connectors (stdio):** declare them in `%LOCALAPPDATA%\nano-ai-studio\mcp.json` as
+  `{"mcpServers": {"name": {"command": "...", "args": []}}}`. They are programs that run with your user
+  permissions; every call asks for permission. Reload the model after changing the file.
 - **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
   the app adjust it automatically according to free RAM and CPU load.
 - **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,
