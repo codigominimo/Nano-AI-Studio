@@ -185,12 +185,14 @@ impl Session {
         let mut messages = messages.to_vec();
         messages.push(Message::new(false, ""));
         let mut total = Stats::default();
-        let mut force = false;
-        let mut forced = false;
+        let asked = messages.iter().rev().find(|m| m.user);
+        let search = folder.is_some() && !helper && asked.is_some_and(|m| tools::asks_web(&m.text));
+        let mut force = search.then_some(tools::FORCE_SEARCH);
+        let mut forced = search;
         for round in 0.. {
             let pending = messages.last().is_some_and(|m| !m.steps.is_empty());
             let sent_messages = &messages[..messages.len() - usize::from(!pending)];
-            let prefill = if std::mem::take(&mut force) { tools::FORCE } else { "" };
+            let prefill = force.take().unwrap_or_default();
             let (mut text, mut sent) = (prefill.to_string(), 0);
             let stats = self.generate(sent_messages, &settings, prefill, cancel, |chunk| {
                 text.push_str(chunk);
@@ -212,10 +214,15 @@ impl Session {
                 // Un solo reintento: al ejecutarse la llamada, la explicación desaparece.
                 let cancelled = cancel.load(Ordering::Relaxed);
                 if folder.is_some() && !forced && !cancelled && tools::only_mentions(&text) {
-                    (force, forced) = (true, true);
+                    (force, forced) = (Some(tools::FORCE), true);
                     continue;
                 }
-                if sent < text.len() {
+                // Una llamada forzada que ha salido mal es texto interno: no se muestra.
+                if !prefill.is_empty() {
+                    if search && round == 0 {
+                        on_output(Output::Text("No se pudo preparar la búsqueda."));
+                    }
+                } else if sent < text.len() {
                     on_output(Output::Text(&text[sent..]));
                 }
                 break;

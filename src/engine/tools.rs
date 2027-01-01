@@ -97,6 +97,17 @@ pub fn parse(text: &str) -> Option<(&str, Vec<&str>)> {
 /// Comienzo de respuesta que obliga al modelo a hacer una llamada.
 pub const FORCE: &str = "<tool_call>\n{\"name\": \"";
 
+/// Comienzo de respuesta que obliga a buscar en internet.
+pub const FORCE_SEARCH: &str = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"";
+
+/// Si el usuario pide expresamente buscar en internet. Los modelos pequeños suelen contestar de
+/// memoria y decir que han buscado.
+pub fn asks_web(message: &str) -> bool {
+    let text = message.to_lowercase();
+    let search = ["busca", "b\u{fa}sca", "search"].iter().any(|word| text.contains(word));
+    search && ["internet", "la web", "the web"].iter().any(|word| text.contains(word))
+}
+
 /// Si el modelo, en vez de usar las herramientas, las nombra o pide la ruta que la aplicación ya
 /// conoce.
 pub fn only_mentions(text: &str) -> bool {
@@ -342,6 +353,8 @@ mod tests {
         assert_eq!(parse("<tool_call>\n{\"name\":"), None);
         assert_eq!(visible("Hola <tool_"), 5);
         assert_eq!(visible("a < b"), 5);
+        assert!(asks_web("Busca en el internet crates.io") && asks_web("search the web for x"));
+        assert!(!asks_web("busca TODO en los archivos"));
         assert!(run("no es json", &mut mcp, None, &cancel, &mut deny).starts_with("error"));
     }
 }
