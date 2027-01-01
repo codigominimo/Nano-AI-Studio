@@ -79,7 +79,7 @@ fn cpu_times() -> Option<(u64, u64, u64)> {
     None
 }
 
-fn memory() -> Option<(u64, u64)> {
+pub fn memory() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
         let mut status = win::MemoryStatus {
@@ -92,6 +92,27 @@ fn memory() -> Option<(u64, u64)> {
     }
     #[cfg(not(windows))]
     None
+}
+
+/// Bytes libres para el usuario en el disco de `dir`.
+pub fn disk_free(dir: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all: *mut u64) -> i32;
+        }
+        let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let (mut free, mut total, mut all) = (0, 0, 0);
+        // SAFETY: la ruta termina en cero y los punteros son variables locales.
+        (unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, &mut total, &mut all) } != 0).then_some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// Mide la carga entre una llamada y la siguiente.

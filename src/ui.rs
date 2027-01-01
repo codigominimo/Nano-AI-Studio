@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    engine::recommend::{self, Machine, Speed},
     engine::{model::Memory, simd::Isa, tools, Message, Stats},
     hub,
     store::{Chat, Config, Settings, Store},
@@ -77,6 +78,8 @@ pub struct Studio {
     repo: Option<String>,
     files: Vec<hub::RepoFile>,
     download: Option<Download>,
+    /// Valoración del equipo, mientras se muestran los modelos recomendados.
+    recommended: Option<Machine>,
 }
 
 fn gib(bytes: u64) -> String {
@@ -119,6 +122,7 @@ impl Studio {
             error: None,
             query: String::new(),
             searching: false,
+            recommended: None,
             repos: Vec::new(),
             repo: None,
             files: Vec::new(),
@@ -608,6 +612,8 @@ impl Studio {
                 }
             }
 
+            self.recommendations(ui);
+
             ui.heading("Modelos en este equipo");
             let (mut load, mut delete, mut forget) = (None, None, None);
             let models_dir = self.store.models_dir();
@@ -757,17 +763,80 @@ impl Studio {
             });
         }
         if let Some(file) = chosen {
-            let cancel = Arc::new(AtomicBool::new(false));
-            self.error = None;
-            self.download =
-                Some(Download { name: file.clone(), done: 0, total: None, cancel: cancel.clone() });
-            let (repo, dir) = (repo.to_string(), self.store.models_dir());
-            self.worker.notify.spawn(move |notify| {
-                let result = hub::download(&repo, &file, &dir, &cancel, |done, total| {
-                    notify.send(Event::Progress(done, total))
-                });
-                Event::Downloaded(result.map_err(|e| format!("{e:#}")))
+            self.start_download(repo.to_string(), file);
+        }
+    }
+
+    fn start_download(&mut self, repo: String, file: String) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.error = None;
+        self.download = Some(Download { name: file.clone(), done: 0, total: None, cancel: cancel.clone() });
+        let dir = self.store.models_dir();
+        self.worker.notify.spawn(move |notify| {
+            let result = hub::download(&repo, &file, &dir, &cancel, |done, total| {
+                notify.send(Event::Progress(done, total))
             });
+            Event::Downloaded(result.map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn recommendations(&mut self, ui: &mut Ui<'_>) {
+        let label = if self.recommended.is_some() { "Ocultar recomendados" } else { "Recomendados" };
+        if ui.button(label).clicked() {
+            self.recommended = match self.recommended {
+                Some(_) => None,
+                None => Machine::detect(&self.store.models_dir()),
+            };
+        }
+        let Some(machine) = self.recommended else { return };
+        let disk = machine.disk.map_or(String::new(), |free| format!(" · {} libres en disco", gib(free)));
+        ui.card().children(|ui| {
+            ui.heading("Tu equipo");
+            ui.text(format_args!(
+                "{} de RAM ({} libres ahora) · {} núcleos · {}{disk}",
+                gib(machine.ram),
+                gib(machine.free_ram),
+                machine.cores,
+                machine.isa.label(),
+            ));
+            ui.text("Es una estimación, sin usar tarjeta gráfica: todo se calcula en la CPU.").muted();
+        });
+        let dir = self.store.models_dir();
+        let best = machine.best().map(|m| m.file);
+        let (mut load, mut download) = (None, None);
+        for model in recommend::MODELS {
+            let speed = machine.speed(model.size);
+            let path = hub::local_path(&dir, model.file).ok().filter(|p| p.exists());
+            let full = path.is_none() && machine.disk.is_some_and(|free| free < model.size);
+            ui.key(model.file, |ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if let Some(path) = &path {
+                        if ui.button("Cargar").small().disabled(self.loading.is_some()).clicked() {
+                            load = Some(path.clone());
+                        }
+                    } else {
+                        let cannot = speed == Speed::TooBig || full || self.download.is_some();
+                        if ui.button("Descargar").small().disabled(cannot).clicked() {
+                            download = Some(model);
+                        }
+                    }
+                    let mark = if best == Some(model.file) { "★ Mejor para tu equipo: " } else { "" };
+                    let note = if full { " · no hay espacio en disco" } else { "" };
+                    ui.text(format_args!(
+                        "{mark}{}  ({}) — {}. {}{note}",
+                        model.name,
+                        gib(model.size),
+                        speed.label(),
+                        model.about,
+                    ));
+                });
+            });
+        }
+        if let Some(path) = load {
+            self.load(path);
+        }
+        if let Some(model) = download {
+            self.start_download(model.repo.into(), model.file.into());
         }
     }
 

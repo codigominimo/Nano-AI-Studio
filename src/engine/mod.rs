@@ -8,6 +8,7 @@ pub mod chat;
 pub mod gguf;
 pub mod model;
 mod qwen4;
+pub mod recommend;
 pub mod sampler;
 pub mod simd;
 mod system;
