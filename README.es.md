@@ -52,6 +52,8 @@ grandes responden mejor y necesitan más memoria.
 - **Conectores MCP (stdio):** decláralos en `%LOCALAPPDATA%\nano-ai-studio\mcp.json` con el formato
   `{"mcpServers": {"nombre": {"command": "...", "args": []}}}`. Son programas que se ejecutan con tus
   permisos; cada llamada pide permiso. Vuelve a cargar el modelo tras cambiar el archivo.
+- **Caché de instrucciones:** el prompt de sistema y la lista de herramientas ya procesados se guardan en
+  la carpeta de datos (unos pocos archivos de decenas de MB), y los siguientes chats empiezan mucho antes.
 - **Memoria del modelo:** mantén en RAM del 100 % al 0 % de los pesos (el resto se lee del disco), o
   deja que la aplicación lo ajuste sola según la RAM libre y el uso de CPU.
 - **Detección de CPU:** elige las instrucciones más rápidas que admita tu procesador (genérico,

@@ -133,7 +133,10 @@ fn run(inbox: Receiver<Command>, out: Notify, cancel: Arc<AtomicBool>) {
                         let (info, context_length) = (model.info(), model.context_length);
                         let tools = model.supports_tools();
                         let mut new = Session::new(model);
-                        new.mcp_config = crate::store::Store::open().ok().map(|store| store.mcp_config());
+                        if let Ok(store) = crate::store::Store::open() {
+                            new.mcp_config = Some(store.mcp_config());
+                            new.cache_instructions(store.cache_dir(), &path);
+                        }
                         let status = out.clone();
                         new.on_memory(move |text| status.send(Event::Memory(text)));
                         out.send(Event::Loaded { path, info, context_length, tools });

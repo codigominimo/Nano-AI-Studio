@@ -51,6 +51,8 @@ answer better and need more memory.
 - **MCP connectors (stdio):** declare them in `%LOCALAPPDATA%\nano-ai-studio\mcp.json` as
   `{"mcpServers": {"name": {"command": "...", "args": []}}}`. They are programs that run with your user
   permissions; every call asks for permission. Reload the model after changing the file.
+- **Instruction cache:** the processed system prompt and tool list are saved in the app's data folder
+  (a few files of some tens of MB), so later chats start much sooner.
 - **Model memory:** keep from 100 % to 0 % of the weights in RAM (the rest is read from disk), or let
   the app adjust it automatically according to free RAM and CPU load.
 - **CPU detection:** picks the fastest instruction set your processor supports (generic, SSSE3, AVX2,

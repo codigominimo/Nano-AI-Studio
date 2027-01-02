@@ -5,6 +5,7 @@ mod auto;
 #[cfg(target_arch = "x86_64")]
 mod kquant;
 mod mcp;
+mod prefix;
 mod web;
 pub mod chat;
 pub mod gguf;
@@ -66,13 +67,20 @@ pub struct Session {
     /// Archivo con los conectores MCP; arrancan al usar por primera vez un proyecto.
     pub mcp_config: Option<PathBuf>,
     mcp: Option<mcp::Hub>,
+    /// Instrucciones ya procesadas, guardadas en disco.
+    prefix: Option<prefix::PrefixCache>,
 }
 
 impl Session {
     pub fn new(model: Model) -> Self {
         let cache = model.new_cache();
         let balancer = auto::Balancer::default();
-        Self { model, cache, history: Vec::new(), balancer, listener: None, mcp_config: None, mcp: None }
+        Self { model, cache, history: Vec::new(), balancer, listener: None, mcp_config: None, mcp: None, prefix: None }
+    }
+
+    /// Guarda en `dir` las instrucciones procesadas con el modelo del archivo `model`.
+    pub fn cache_instructions(&mut self, dir: PathBuf, model: &std::path::Path) {
+        self.prefix = prefix::PrefixCache::new(dir, model);
     }
 
     pub fn on_memory(&mut self, listener: impl FnMut(String) + Send + 'static) {
@@ -102,7 +110,7 @@ impl Session {
     }
 
     /// Construye el prompt descartando los turnos más antiguos hasta que quepa.
-    fn prompt(&self, messages: &[Message], s: &Settings, limit: usize) -> Result<(Vec<u32>, usize)> {
+    fn prompt(&self, messages: &[Message], s: &Settings, limit: usize) -> Result<(Vec<u32>, usize, usize)> {
         let use_tools = s.tools && self.model.supports_tools();
         // El último mensaje del usuario y lo que le sigue no se pueden descartar.
         let last_user = messages.iter().rposition(|m| m.user).unwrap_or(0);
@@ -142,7 +150,12 @@ impl Session {
         loop {
             let tokens = chat::encode(&self.model, &system, &messages[skip..], s.thinking, tool_prompt.as_deref(), &context);
             if tokens.len() <= limit {
-                return Ok((tokens, skip));
+                // Lo que no cambia entre chats: hasta donde empieza el contexto del momento.
+                let fixed = tool_prompt.as_deref().map_or(0, |tools| {
+                    let alone = chat::encode(&self.model, &system, &[], s.thinking, Some(tools), "");
+                    tokens.iter().zip(&alone).take_while(|(a, b)| a == b).count()
+                });
+                return Ok((tokens, skip, fixed));
             }
             if skip >= last_user {
                 bail!(
@@ -309,7 +322,7 @@ impl Session {
         let n_ctx = s.n_ctx.clamp(16, self.model.context_length);
         // Se reserva sitio para la respuesta, sin que ocupe más de la mitad del contexto.
         let limit = n_ctx - s.max_tokens.min(n_ctx / 2).max(1);
-        let (mut prompt, dropped) = self.prompt(messages, s, limit)?;
+        let (mut prompt, dropped, fixed) = self.prompt(messages, s, limit)?;
         if !prefill.is_empty() {
             self.model.tokenizer.encode_special(prefill, &mut prompt);
         }
@@ -326,6 +339,15 @@ impl Session {
             dropped,
             ..Stats::default()
         };
+        // En un chat nuevo las instrucciones pueden estar ya procesadas en disco.
+        if reuse < fixed && fixed < prompt.len() {
+            if let Some(saved) = &self.prefix {
+                if saved.load(&prompt[..fixed], &mut self.cache) {
+                    self.history = prompt[..fixed].to_vec();
+                    (reuse, stats.reused_tokens) = (fixed, fixed);
+                }
+            }
+        }
         let start = Instant::now();
         let mut logits = Vec::new();
         for chunk in prompt[reuse..].chunks(BATCH) {
@@ -337,6 +359,9 @@ impl Session {
             self.history.extend_from_slice(chunk);
         }
         stats.prompt_secs = start.elapsed().as_secs_f32();
+        if let Some(saved) = self.prefix.as_ref().filter(|_| fixed > 0) {
+            saved.save(&prompt[..fixed], &self.cache);
+        }
 
         let params = sampler::Params {
             temperature: s.temperature,

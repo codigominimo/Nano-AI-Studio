@@ -174,6 +174,40 @@ impl Cache {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    /// Escribe las claves y valores de las primeras `len` posiciones. Solo para modelos de
+    /// atención, sin estado recurrente.
+    pub fn write_to(&self, len: usize, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.qwen4.is_some() || self.layers.iter().any(|l| !l.conv.is_empty()) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        for head in self.layers.iter().flat_map(|l| l.k.iter().chain(&l.v)) {
+            let bytes: Vec<u8> = head[..len * self.head_dim].iter().flat_map(|v| v.to_le_bytes()).collect();
+            out.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Lo contrario de `write_to`; exige que no sobre ni falte nada.
+    pub fn read_from(&mut self, len: usize, input: &mut impl std::io::Read) -> std::io::Result<()> {
+        let mut bytes = vec![0; len * self.head_dim * 2];
+        // Primero se lee todo: un archivo dañado no deja la cache a medias.
+        let count: usize = self.layers.iter().map(|l| l.k.len() + l.v.len()).sum();
+        let mut heads = Vec::with_capacity(count);
+        for _ in 0..count {
+            input.read_exact(&mut bytes)?;
+            heads.push(bytes.as_chunks::<2>().0.iter().map(|&b| f16::from_le_bytes(b)).collect::<Vec<_>>());
+        }
+        if input.read(&mut [0])? != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut heads = heads.into_iter();
+        for head in self.layers.iter_mut().flat_map(|l| l.k.iter_mut().chain(&mut l.v)) {
+            *head = heads.next().unwrap_or_default();
+        }
+        self.len = len;
+        Ok(())
+    }
     /// Recorta a `len` posiciones como mucho y devuelve las que quedan. El estado recurrente no
     /// se puede rebobinar: en ese caso se empieza de cero.
     pub fn truncate(&mut self, len: usize) -> usize {
@@ -642,5 +676,27 @@ impl Model {
             ("Memoria", self.memory.label()),
             ("Instrucciones de CPU", self.cpu_report()),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_cache_se_guarda_y_se_recupera() {
+        let layer = |len: usize| {
+            let head: Vec<f16> = (0..len * 4).map(|i| f16::from_f32(i as f32)).collect();
+            LayerCache { k: vec![head.clone()], v: vec![head], conv: Vec::new() }
+        };
+        let full = Cache { qwen4: None, layers: vec![layer(5), layer(5)], len: 5, head_dim: 4 };
+        let mut bytes = Vec::new();
+        full.write_to(3, &mut bytes).unwrap();
+        let mut copy = Cache { qwen4: None, layers: vec![layer(0), layer(0)], len: 0, head_dim: 4 };
+        copy.read_from(3, &mut bytes.as_slice()).unwrap();
+        assert_eq!(copy.len, 3);
+        assert_eq!(copy.layers[1].v[0], full.layers[1].v[0][..12]);
+        assert!(copy.read_from(2, &mut bytes.as_slice()).is_err(), "sobran datos");
+        assert!(copy.read_from(4, &mut bytes.as_slice()).is_err(), "faltan datos");
     }
 }

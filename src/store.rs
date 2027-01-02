@@ -111,6 +111,10 @@ impl Store {
         self.root.join("models")
     }
 
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
     /// Conectores MCP declarados por el usuario.
     pub fn mcp_config(&self) -> PathBuf {
         self.root.join("mcp.json")
