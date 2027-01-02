@@ -2,6 +2,8 @@
 
 mod agent;
 mod auto;
+#[cfg(target_arch = "x86_64")]
+mod kquant;
 mod mcp;
 mod web;
 pub mod chat;
@@ -45,6 +47,9 @@ pub enum Output<'a> {
     /// Una herramienta usada; el texto emitido hasta ahora pasa a formar parte del paso.
     Tool(tools::Step),
 }
+
+/// Tokens del prompt que se procesan a la vez.
+pub const BATCH: usize = 32;
 
 /// Máximo de rondas de herramientas en una respuesta.
 const MAX_TOOL_ROUNDS: usize = 5;
@@ -323,7 +328,7 @@ impl Session {
         };
         let start = Instant::now();
         let mut logits = Vec::new();
-        for chunk in prompt[reuse..].chunks(32) {
+        for chunk in prompt[reuse..].chunks(BATCH) {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(stats);
             }

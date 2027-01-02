@@ -39,11 +39,17 @@ fn cli(args: &[String], store: &store::Store) -> Result<()> {
             println!("\n{stats:?}");
             println!("CPU: {}", session.model.cpu_report());
         }
+        // Medición comparable con `llama-bench`: 512 tokens de prompt y 64 generados.
+        ["bench", model, threads] => {
+            let model = engine::model::Model::load(Path::new(model), engine::model::Memory::default())?;
+            rayon::ThreadPoolBuilder::new().num_threads(threads.parse()?).build_global()?;
+            println!("{}", model.bench(512, 64));
+        }
         ["download", repo, file] => {
             let path = hub::download(repo, file, &store.models_dir(), &cancel, |_, _| {})?;
             println!("{}", path.display());
         }
-        _ => bail!("uso: nano-ai-studio [run <modelo> <texto> | download <repo> <archivo>]"),
+        _ => bail!("uso: nano-ai-studio [run <modelo> <texto> | bench <modelo> <hilos> | download <repo> <archivo>]"),
     }
     Ok(())
 }

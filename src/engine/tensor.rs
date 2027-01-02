@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+#[cfg(target_arch = "x86_64")]
+use super::kquant;
 use super::{
     simd::{self, Dot, Isa},
     system,
@@ -107,26 +109,32 @@ fn f32_at(b: &[u8], i: usize) -> f32 {
 
 /// Vector de entrada cuantizado en bloques de 32 valores con una escala por bloque.
 pub struct Q8 {
-    data: Vec<i8>,
-    scale: Vec<f32>,
-    sum: Vec<i32>,
+    pub(super) data: Vec<i8>,
+    pub(super) scale: Vec<f32>,
+    pub(super) sum: Vec<i32>,
 }
 
 impl Q8 {
-    pub fn new(x: &[f32]) -> Self {
+    /// `shared`: valores que comparten escala (32 en los formatos simples, 256 en los K, como
+    /// en ggml: así su producto se acumula en enteros durante todo el superbloque). Las escalas
+    /// y sumas se guardan siempre por cada 32.
+    pub fn new(x: &[f32], shared: usize) -> Self {
         let blocks = x.len().div_ceil(32);
         let mut q = Q8 { data: vec![0; blocks * 32], scale: vec![0.0; blocks], sum: vec![0; blocks] };
-        for (b, chunk) in x.chunks(32).enumerate() {
-            let max = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (g, group) in x.chunks(shared).enumerate() {
+            let max = group.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             if max == 0.0 {
                 continue;
             }
             let inv = 127.0 / max;
-            q.scale[b] = max / 127.0;
-            for (i, v) in chunk.iter().enumerate() {
-                let n = (v * inv).round() as i8;
-                q.data[b * 32 + i] = n;
-                q.sum[b] += n as i32;
+            for (b, chunk) in group.chunks(32).enumerate() {
+                let b = g * shared / 32 + b;
+                q.scale[b] = max / 127.0;
+                for (i, v) in chunk.iter().enumerate() {
+                    let n = (v * inv).round() as i8;
+                    q.data[b * 32 + i] = n;
+                    q.sum[b] += n as i32;
+                }
             }
         }
         q
@@ -560,6 +568,19 @@ impl Tensor {
         }
     }
 
+    /// Kernel AVX2 de los formatos K más usados; `false` si este tensor no lo tiene.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn rows_k(&self, data: &[u8], q: &[Q8], out: &mut [f32], n: usize) -> bool {
+        if kquant::block_bytes(self.dtype).is_none() {
+            return false;
+        }
+        for (row, out) in data.chunks_exact(self.row_bytes).zip(out.chunks_mut(n)) {
+            kquant::dot_row(self.dtype, row, q, out);
+        }
+        true
+    }
+
     // Cada nivel necesita su propia función: así todo lo que se inserta en ella, incluida la
     // decodificación de bloques, se compila con esas instrucciones.
     #[cfg(target_arch = "x86_64")]
@@ -589,6 +610,9 @@ impl Tensor {
     fn dot_rows(&self, isa: Isa, data: &[u8], x: &[f32], q: &[Q8], out: &mut [f32], n: usize) {
         match isa {
             // SAFETY: `isa` procede de `Isa::supported` o `Isa::current`.
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni if unsafe { self.rows_k(data, q, out, n) } => {}
+            // SAFETY: como arriba.
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => unsafe { self.rows_avx2(data, x, q, out, n) },
             #[cfg(target_arch = "x86_64")]
@@ -629,7 +653,8 @@ impl Tensor {
         assert_eq!(x.len(), self.cols * n, "dimensiones incompatibles");
         let integer = !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16);
         let q: Vec<Q8> = if integer {
-            x.chunks_exact(self.cols).map(Q8::new).collect()
+            let shared = if self.dtype.block().0 == 256 { 256 } else { 32 };
+            x.chunks_exact(self.cols).map(|x| Q8::new(x, shared)).collect()
         } else {
             Vec::new()
         };
@@ -706,7 +731,10 @@ mod tests {
             for percent in [0, 50, 100] {
                 t.set_share(percent);
                 for isa in Isa::supported() {
-                    assert_eq!(got, t.matmul_with(isa, &x, 2), "{ty:?} con {isa:?} al {percent} %");
+                    // Los kernels K suman en otro orden: se admite el redondeo de f32.
+                    let other = t.matmul_with(isa, &x, 2);
+                    let close = got.iter().zip(&other).all(|(a, b)| (a - b).abs() <= 1e-5 * a.abs().max(100.0));
+                    assert!(close, "{ty:?} con {isa:?} al {percent} %: {got:?} != {other:?}");
                 }
             }
             let mut row = vec![0.0; cols];

@@ -554,6 +554,31 @@ impl Model {
         self.timings = timings;
     }
 
+    /// Tokens por segundo al procesar `prompt` tokens de una vez y al generar `generated` de uno
+    /// en uno (mejor de tres).
+    pub fn bench(&self, prompt: usize, generated: usize) -> String {
+        let tokens: Vec<u32> = (0..prompt as u32).map(|i| 100 + i * 7).collect();
+        let (mut read, mut write) = (0.0f64, 0.0f64);
+        for _ in 0..3 {
+            let mut cache = self.new_cache();
+            let start = Instant::now();
+            for chunk in tokens.chunks(super::BATCH) {
+                self.forward(chunk, &mut cache);
+            }
+            read = read.max(prompt as f64 / start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            for i in 0..generated {
+                self.forward(&tokens[i..i + 1], &mut cache);
+            }
+            write = write.max(generated as f64 / start.elapsed().as_secs_f64());
+        }
+        let mut types: Vec<String> = self.weights().iter().map(|t| format!("{:?}", t.dtype)).collect();
+        types.sort();
+        types.dedup();
+        let output = self.output.as_ref().unwrap_or(&self.token_embd).dtype;
+        format!("prompt {read:.1} t/s · generación {write:.1} t/s · capas {} · salida {output:?}", types.join("+"))
+    }
+
     /// Nivel elegido y velocidad relativa de cada uno de los disponibles.
     pub fn cpu_report(&self) -> String {
         let chosen = Isa::current();
