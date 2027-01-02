@@ -108,6 +108,31 @@ pub fn asks_web(message: &str) -> bool {
     search && ["internet", "la web", "the web"].iter().any(|word| text.contains(word))
 }
 
+/// Si el usuario pide una acción o la respuesta da a entender que la ha hecho. Ante la duda es
+/// mejor que sí: sirve para avisar de que no se ejecutó nada.
+pub fn involves_action(request: &str, reply: &str) -> bool {
+    // Comienzos de palabra de órdenes y de las cosas sobre las que actúan.
+    const ASKS: &[&str] = &[
+        "abr", "add", "añad", "arch", "arregl", "borr", "busc", "búsc", "cambi", "carpeta", "command", "comando", "commit", "compil", "copi",
+        "corr", "corrig", "crea", "creá", "create", "delet", "descarg", "director", "download", "edit", "ejecu", "elimin", "escrib", "execut",
+        "fich", "file", "find", "fix", "folder", "gener", "guard", "haz", "hazlo", "instal", "lanz", "lee", "leé", "léeme", "list", "make",
+        "modific", "move", "mueve", "muév", "open", "pon", "read", "remov", "renam", "renombr", "replace", "run", "save", "search",
+        "sustitu", "test", "updat", "write", "actualiz", "adelante", "proced",
+    ];
+    // Formas con las que se afirma haber hecho algo.
+    const CLAIMS: &[&str] = &[
+        "he ", "hemos ", "se ha ", "ha sido ", "ya está", "listo", "hecho", "i have ", "i've ", "has been ", "done", "created", "saved",
+        "deleted", "updated",
+    ];
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'').map(|w| w.trim_matches('.').to_string()).collect()
+    };
+    // Un nombre con extensión, como `notas.txt`, también delata una petición sobre archivos.
+    let asks = words(request).iter().any(|w| w.contains('.') || ASKS.iter().any(|a| if a.len() < 3 { w == a } else { w.starts_with(a) }));
+    let reply = format!(" {} ", words(reply).join(" "));
+    asks || CLAIMS.iter().any(|c| reply.contains(&format!(" {c}")))
+}
+
 /// Si el modelo, en vez de usar las herramientas, las nombra o pide la ruta que la aplicación ya
 /// conoce.
 pub fn only_mentions(text: &str) -> bool {
@@ -327,6 +352,17 @@ pub fn now() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_aviso_solo_sale_si_hay_una_accion_de_por_medio() {
+        assert!(!involves_action("Say hello in one short sentence. Do not use any tool.", "Hello!"));
+        assert!(!involves_action("Hola, ¿qué tal?", "¡Muy bien! ¿En qué puedo ayudarte?"));
+        assert!(involves_action("Crea un archivo de notas", "Claro."));
+        assert!(involves_action("¿Qué hay en saludo.py?", "Un saludo."));
+        assert!(involves_action("sí, hazlo", "Vale."));
+        assert!(involves_action("Hola", "He creado la carpeta."));
+        assert!(involves_action("Hi", "I've saved it."));
+    }
 
     #[test]
     fn calcula_con_prioridad_y_rechaza_lo_invalido() {

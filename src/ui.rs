@@ -514,7 +514,8 @@ impl Studio {
                             // En un proyecto, el modelo puede decir que ha hecho algo sin
                             // haberlo hecho: se avisa al terminar la respuesta.
                             let writing = self.generating == Some(chat.id) && i + 1 == chat.messages.len();
-                            if chat.settings.workspace.is_some() && !m.user && m.steps.is_empty() && !writing {
+                            let request = i.checked_sub(1).map_or("", |p| chat.messages[p].text.as_str());
+                            if chat.settings.workspace.is_some() && !m.user && m.steps.is_empty() && !writing && tools::involves_action(request, &m.text) {
                                 ui.text("No se ha ejecutado ninguna acción.").muted();
                             }
                         });
